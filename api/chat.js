@@ -20,7 +20,7 @@ const THINK_LEVEL_MAP = {
 const THINKING_MODEL_DEFAULTS = {
     'gemini-3.5-flash-lite': null,
     'gemini-3.6-flash': 'low',
-    'gemini-3.8-flash': 'low'
+    'gemini-4-hydrogen': 'low'
 };
 
 /*
@@ -5357,7 +5357,7 @@ async function handler(req, res) {
         const modelDisplayName =
             MODEL_NAME === 'gemini-3.5-flash-lite' ? 'Virtual Bot 1.1' :
             MODEL_NAME === 'gemini-3.6-flash' ? 'Virtual Bot 1.6' :
-            MODEL_NAME === 'gemini-3.8-flash' ? 'Virtual Bot 1.8' :
+            MODEL_NAME === 'gemini-4-hydrogen' ? 'Virtual Bot 1.8' :
             'Virtual Bot';
 
         systemText = `
@@ -5586,10 +5586,10 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
             );
         }
 
-        // 3.8 Flash: Ø§Ú¯Ø± Ù†Ø§Ù…ÙˆØ¬ÙˆØ¯/Ø´Ù„ÙˆØº Ø¨ÙˆØ¯ Ø§ÙˆÙ„ 3.6 (Ù‡Ù…Ø§Ù† Ú©ÛŒÙÛŒØª Ù†Ø²Ø¯ÛŒÚ©)ØŒ Ø¨Ø¹Ø¯ lite.
+        // Gemini 4 Hydrogen: Ø§Ú¯Ø± Ù†Ø§Ù…ÙˆØ¬ÙˆØ¯/Ø´Ù„ÙˆØº Ø¨ÙˆØ¯ Ø§ÙˆÙ„ 3.6 (Ù‡Ù…Ø§Ù† Ú©ÛŒÙÛŒØª Ù†Ø²Ø¯ÛŒÚ©)ØŒ Ø¨Ø¹Ø¯ lite.
         if (
             MODEL_NAME ===
-            'gemini-3.8-flash'
+            'gemini-4-hydrogen'
         ) {
             modelsToTry.push(
                 'gemini-3.6-flash'
