@@ -314,7 +314,13 @@ async function getRedisClient() {
     if (!process.env.REDIS_URL) return null;
     if (!__redisClientPromise) {
         __redisClientPromise = import('redis').then(async ({ createClient }) => {
-            const client = createClient({ url: process.env.REDIS_URL });
+            // FIX (کندی/هنگ): وقتی آدرس Redis در دسترس نباشد (ENOTFOUND)، کلاینت پیش‌فرض
+            // برای همیشه دوباره تلاش می‌کند و connect() هیچ‌وقت تمام نمی‌شود؛ هر await
+            // روی آن مسیر درخواست را معطل می‌کرد. حالا بعد از ۲ تلاش خطا می‌دهد.
+            const client = createClient({
+                url: process.env.REDIS_URL,
+                socket: { connectTimeout: 1500, reconnectStrategy: (retries) => (retries >= 2 ? new Error('redis unreachable') : 300) }
+            });
             client.on('error', (err) => log.warn('usage.redis_error', { message: err?.message || String(err) }));
             await client.connect();
             return client;
@@ -342,7 +348,11 @@ async function usageKvCommand(command, args = []) {
             return data?.result ?? null;
         } finally { clearTimeout(timeoutId); }
     }
-    const client = await getRedisClient();
+    // سقف انتظار ۱.۵ ثانیه تا Redis خراب هیچ‌وقت جواب کاربر را معطل نکند.
+    const client = await Promise.race([
+        getRedisClient(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('redis connect timeout')), 1500))
+    ]);
     if (!client) return null;
     switch (command) {
         case 'ZADD': return client.zAdd(args[0], [{ score: Number(args[1]), value: String(args[2]) }]);
@@ -5600,6 +5610,14 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
             );
         }
 
+        // FIX: هر مدلی که کلاینت بفرستد (مثلاً gemini-3.8-flash از اپ اندروید)
+        // و در لیست بالا نباشد، قبلاً هیچ fallback نداشت؛ با 503 یعنی «جواب نمی‌گیرم».
+        // حالا همیشه آخرِ زنجیره به 3.6 و بعد lite می‌رسد.
+        for (const safeModel of ['gemini-3.6-flash', 'gemini-3.5-flash-lite']) {
+            if (!modelsToTry.includes(safeModel)) modelsToTry.push(safeModel);
+        }
+        log.info('model.chain', { requested: model, chain: modelsToTry });
+
         /*
         |--------------------------------------------------------------------------
         | DUAL RESPONSE (A/B) MODE - Ù…Ø±Ø­Ù„Ù‡ Û²
@@ -6182,6 +6200,14 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
                             break outerLoop;
                         }
 
+                        // FIX (کندی): 503 «high demand» مشکل کل مدل است نه کلید؛ امتحان
+                        // همان مدل با تک‌تک کلیدها هر بار ~۴ ثانیه هدر می‌داد. مستقیم
+                        // برو سراغ مدل بعدیِ زنجیره (3.6 سپس lite).
+                        if (classified.category === 'provider_unavailable' && !classified.keySpecific) {
+                            try { res.write(`data: ${JSON.stringify({ step: 'در حال تغییر به مدل سریع‌تر...' })}\n\n`); } catch (_) {}
+                            continue outerLoop;
+                        }
+
                         // FIX (Ú©Ø§Ø±Ø¨Ø± Ø­ÛŒÙ† retryÙ‡Ø§ÛŒ Ú©ÙˆØªØ§ÛŒ Ø±Ø§ÛŒÚ¯Ø§Ù† ÙÙ‚Ø· Ø³Ù‡ Ù†Ù‚Ø·Ù‡â€ŒÛŒ
                         // Ø¨ÛŒâ€ŒÙ…Ø¹Ù†ÛŒ Ù…ÛŒâ€ŒØ¯ÛŒØ¯ Ùˆ Ø¯Ø± Ù†Ù‡Ø§ÛŒØª Ú¯Ø§Ù‡ÛŒ "Ù¾Ø§Ø³Ø®ÛŒ Ø¯Ø±ÛŒØ§ÙØª Ù†Ø´Ø¯"
                         // Ø±Ø§ Ù…ÛŒâ€ŒØ®ÙˆØ§Ù†Ø¯ØŒ Ø¯Ø± Ø­Ø§Ù„ÛŒ Ú©Ù‡ Ø³Ø±ÙˆØ± Ù‡Ù…Ø§Ù† Ù„Ø­Ø¸Ù‡ Ø¯Ø§Ø´Øª Ø¨Ø§
@@ -6462,6 +6488,11 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
                     // See identical comment in the streaming path above.
                     if (error?.body?.type === 'empty_after_tool_call') {
                         break outerLoopNonStream;
+                    }
+
+                    // FIX (کندی): 503 مربوط به کل مدل است؛ مستقیم مدل بعدی.
+                    if (classified.category === 'provider_unavailable' && !classified.keySpecific) {
+                        continue outerLoopNonStream;
                     }
                 }
             }
