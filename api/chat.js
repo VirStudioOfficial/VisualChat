@@ -305,20 +305,26 @@ const USAGE_KV_PREFIX = 'virtual-bot:google-usage:v2';
 const USAGE_WINDOW_MS = 60_000;
 const USAGE_TTL_SECONDS = 180;
 
+// Vercel's Redis integration may name the variable REDIS_URL or REDIS_URL_REDIS_URL
+// depending on the connection name chosen; accept both.
+function getRedisUrl() {
+    return process.env.REDIS_URL || process.env.REDIS_URL_REDIS_URL || '';
+}
+
 function hasUsageKV() {
-    return Boolean((process.env.KV_REST_API_URL && process.env.KV_REST_API_TOKEN) || process.env.REDIS_URL);
+    return Boolean((process.env.KV_REST_API_URL && process.env.KV_REST_API_TOKEN) || getRedisUrl());
 }
 
 let __redisClientPromise = null;
 async function getRedisClient() {
-    if (!process.env.REDIS_URL) return null;
+    if (!getRedisUrl()) return null;
     if (!__redisClientPromise) {
         __redisClientPromise = import('redis').then(async ({ createClient }) => {
             // FIX (کندی/هنگ): وقتی آدرس Redis در دسترس نباشد (ENOTFOUND)، کلاینت پیش‌فرض
             // برای همیشه دوباره تلاش می‌کند و connect() هیچ‌وقت تمام نمی‌شود؛ هر await
             // روی آن مسیر درخواست را معطل می‌کرد. حالا بعد از ۲ تلاش خطا می‌دهد.
             const client = createClient({
-                url: process.env.REDIS_URL,
+                url: getRedisUrl(),
                 socket: { connectTimeout: 1500, reconnectStrategy: (retries) => (retries >= 2 ? new Error('redis unreachable') : 300) }
             });
             client.on('error', (err) => log.warn('usage.redis_error', { message: err?.message || String(err) }));
