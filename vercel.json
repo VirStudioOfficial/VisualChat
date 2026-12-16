@@ -39,7 +39,7 @@
     }
   ],
   "functions": {
-    "pages/api/chat.js": {
+    "api/chat.js": {
       "maxDuration": 300
     }
   }
