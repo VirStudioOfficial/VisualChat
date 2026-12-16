@@ -308,7 +308,7 @@ const USAGE_TTL_SECONDS = 180;
 // Vercel's Redis integration may name the variable REDIS_URL or REDIS_URL_REDIS_URL
 // depending on the connection name chosen; accept both.
 function getRedisUrl() {
-    return process.env.REDIS_URL || process.env.REDIS_URL_REDIS_URL || '';
+    return process.env.REDIS_URL_REDIS_URL || process.env.REDIS_URL || '';
 }
 
 function hasUsageKV() {
