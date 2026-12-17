@@ -1,5 +1,7 @@
 // pages/api/chat.js
 
+const { GOOGLE_TOOL_DECLARATIONS, isGoogleTool, describeGoogleToolCall, executeGoogleTool } = require('../../lib/googleTools');
+
 /*
 |--------------------------------------------------------------------------
 | Think mode levels
@@ -2601,6 +2603,7 @@ function collectToolSources(state, toolResult) {
 // Falls back to a generic label if the model didn't provide its own
 // "reason" text (only web_search asks for one).
 function describeToolCall(name, args) {
+    if (isGoogleTool(name)) return describeGoogleToolCall(name, args);
     if (name === 'web_search') {
         return (args && args.reason) || `دارم درباره‌ی «${(args && args.query) || ''}» توی وب سرچ می‌کنم...`;
     }
@@ -3261,7 +3264,7 @@ async function executeToolCall(name, args, ctx) {
 // we just no longer throw away real token-by-token streaming to get it.
 // Every tool call along the way is still narrated via onStep(label) before
 // it runs, same as before.
-async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, contents, tavilyKeys, archivedFiles, textFiles, onStep, onChunk, signal, disableTools, hasVideoAttachment, searchCache, searchState, searchIntent, fileEditIntent, scatteredPatternIntent, sharedRequestState, thinkLevel }) {
+async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, contents, tavilyKeys, archivedFiles, textFiles, onStep, onChunk, signal, disableTools, hasVideoAttachment, searchCache, searchState, searchIntent, fileEditIntent, scatteredPatternIntent, sharedRequestState, thinkLevel, googleAccessToken }) {
     // FIX: تشخیص فایل تازه‌ی ضمیمه‌شده در برابر فایل promote-شده از آرشیو
     const originalFreshFileNames = new Set((Array.isArray(textFiles) ? textFiles : []).map(f => f && f.name).filter(Boolean));
     // FIX: فایل‌های ۵۰۰۰+ خطی
@@ -3570,7 +3573,12 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
                         ...((disableTools || scopedSearchState.used) ? {} : (() => {
                             const editToolsAvailableNow = fileEditIntent || (editStates && editStates.size > 0);
                             if (editToolsAvailableNow) editToolsEverAvailable = true;
-                            return { tools: stripLensTool(editToolsAvailableNow ? GEMINI_TOOLS_NO_SEARCH : GEMINI_TOOLS) };
+                            const baseTools = stripLensTool(editToolsAvailableNow ? GEMINI_TOOLS_NO_SEARCH : GEMINI_TOOLS);
+                            return {
+                                tools: googleAccessToken
+                                    ? [{ function_declarations: [...baseTools[0].function_declarations, ...GOOGLE_TOOL_DECLARATIONS] }]
+                                    : baseTools
+                            };
                         })())
                     }),
                     signal: controller.signal
@@ -4541,7 +4549,9 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
             }
 
             const toolCallStartedAt = Date.now();
-            const result = await executeToolCall(call.name, call.args, { tavilyKeys, archivedFiles, textFiles, searchCache, editStates, rejectedWriteBlocksByFile, originalFreshFileNames, userImages });
+            const result = isGoogleTool(call.name)
+                ? await executeGoogleTool(call.name, call.args, googleAccessToken)
+                : await executeToolCall(call.name, call.args, { tavilyKeys, archivedFiles, textFiles, searchCache, editStates, rejectedWriteBlocksByFile, originalFreshFileNames, userImages });
             const toolCallDurationMs = Date.now() - toolCallStartedAt;
 
             if (call.name === 'web_search') scopedSearchState.result = result;
@@ -4820,6 +4830,13 @@ async function handler(req, res) {
             // FEATURE: پاسخی دریافت نشد بعد از throttle شدن تب پس‌زمینه
             requestId: rawRequestId
         } = req.body || {};
+
+        // Google connector token (Android sends it in a header, never in the
+        // body, so it can't end up in body logs). Used only for this request.
+        const rawGoogleToken = req.headers && req.headers['x-google-token'];
+        const googleAccessToken = (typeof rawGoogleToken === 'string' && rawGoogleToken.length > 20 && rawGoogleToken.length < 4096 && /^[A-Za-z0-9._~+\/=-]+$/.test(rawGoogleToken))
+            ? rawGoogleToken
+            : null;
 
         const requestId = (typeof rawRequestId === 'string' || typeof rawRequestId === 'number')
             ? String(rawRequestId).trim().slice(0, 128)
@@ -5671,6 +5688,7 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
 
                 const runOne = (variantSystemText, variantKey) =>
                     runAgentLoop({
+ googleAccessToken,
                         currentModel: MODEL_NAME,
                         currentKey: variantKey,
                         keyIndex: 1,
@@ -5967,6 +5985,7 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
                         })();
 
                         const agentResult = await runAgentLoop({
+ googleAccessToken,
                             currentModel,
                             currentKey,
                             keyIndex: geminiKeys.indexOf(currentKey) + 1,
@@ -6399,6 +6418,7 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
                     // intermediate steps, since there's no open connection
                     // to push them over.
                     const agentResult = await runAgentLoop({
+ googleAccessToken,
                         currentModel,
                         currentKey,
                         keyIndex: geminiKeys.indexOf(currentKey) + 1,
