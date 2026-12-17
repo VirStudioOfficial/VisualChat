@@ -5602,15 +5602,11 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
             );
         }
 
-        // Gemini 4 Hydrogen: اگر ناموجود/شلوغ بود اول 3.6 (همان کیفیت نزدیک)، بعد lite.
+        // Gemini 4 Hydrogen: اگر ناموجود/شلوغ بود مستقیم lite (3.6 خودش معمولاً شلوغ است).
         if (
             MODEL_NAME ===
             'gemini-4-hydrogen'
         ) {
-            modelsToTry.push(
-                'gemini-3.6-flash'
-            );
-
             modelsToTry.push(
                 'gemini-3.5-flash-lite'
             );
@@ -5619,7 +5615,7 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
         // FIX: هر مدلی که کلاینت بفرستد (مثلاً gemini-3.8-flash از اپ اندروید)
         // و در لیست بالا نباشد، قبلاً هیچ fallback نداشت؛ با 503 یعنی «جواب نمی‌گیرم».
         // حالا همیشه آخرِ زنجیره به 3.6 و بعد lite می‌رسد.
-        for (const safeModel of ['gemini-3.6-flash', 'gemini-3.5-flash-lite']) {
+        for (const safeModel of ['gemini-3.5-flash-lite', 'gemini-3.6-flash']) {
             if (!modelsToTry.includes(safeModel)) modelsToTry.push(safeModel);
         }
         log.info('model.chain', { requested: model, chain: modelsToTry });
