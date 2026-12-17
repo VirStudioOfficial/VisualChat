@@ -1,6 +1,6 @@
 // pages/api/chat.js
 
-const { GOOGLE_TOOL_DECLARATIONS, isGoogleTool, describeGoogleToolCall, executeGoogleTool } = require('../lib/googleTools');
+const { GOOGLE_TOOL_DECLARATIONS, isGoogleTool, describeGoogleToolCall, executeGoogleTool, parseGoogleServices, filterGoogleToolDeclarations, isGoogleServiceAllowed, buildGoogleConnectorPrompt } = require('../lib/googleTools');
 
 /*
 |--------------------------------------------------------------------------
@@ -3264,7 +3264,7 @@ async function executeToolCall(name, args, ctx) {
 // we just no longer throw away real token-by-token streaming to get it.
 // Every tool call along the way is still narrated via onStep(label) before
 // it runs, same as before.
-async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, contents, tavilyKeys, archivedFiles, textFiles, onStep, onChunk, signal, disableTools, hasVideoAttachment, searchCache, searchState, searchIntent, fileEditIntent, scatteredPatternIntent, sharedRequestState, thinkLevel, googleAccessToken }) {
+async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, contents, tavilyKeys, archivedFiles, textFiles, onStep, onChunk, signal, disableTools, hasVideoAttachment, searchCache, searchState, searchIntent, fileEditIntent, scatteredPatternIntent, sharedRequestState, thinkLevel, googleAccessToken, googleServices }) {
     // FIX: تشخیص فایل تازه‌ی ضمیمه‌شده در برابر فایل promote-شده از آرشیو
     const originalFreshFileNames = new Set((Array.isArray(textFiles) ? textFiles : []).map(f => f && f.name).filter(Boolean));
     // FIX: فایل‌های ۵۰۰۰+ خطی
@@ -3576,7 +3576,7 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
                             const baseTools = stripLensTool(editToolsAvailableNow ? GEMINI_TOOLS_NO_SEARCH : GEMINI_TOOLS);
                             return {
                                 tools: googleAccessToken
-                                    ? [{ function_declarations: [...baseTools[0].function_declarations, ...GOOGLE_TOOL_DECLARATIONS] }]
+                                    ? [{ function_declarations: [...baseTools[0].function_declarations, ...filterGoogleToolDeclarations(googleServices)] }]
                                     : baseTools
                             };
                         })())
@@ -4550,7 +4550,9 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
 
             const toolCallStartedAt = Date.now();
             const result = isGoogleTool(call.name)
-                ? await executeGoogleTool(call.name, call.args, googleAccessToken)
+                ? (isGoogleServiceAllowed(call.name, googleServices)
+                    ? await executeGoogleTool(call.name, call.args, googleAccessToken)
+                    : { error: 'این سرویس گوگل در بخش «کانکتورها» خاموش است. از کاربر بخواه آن را روشن کند.' })
                 : await executeToolCall(call.name, call.args, { tavilyKeys, archivedFiles, textFiles, searchCache, editStates, rejectedWriteBlocksByFile, originalFreshFileNames, userImages });
             const toolCallDurationMs = Date.now() - toolCallStartedAt;
 
@@ -4837,6 +4839,9 @@ async function handler(req, res) {
         const googleAccessToken = (typeof rawGoogleToken === 'string' && rawGoogleToken.length > 20 && rawGoogleToken.length < 4096 && /^[A-Za-z0-9._~+\/=-]+$/.test(rawGoogleToken))
             ? rawGoogleToken
             : null;
+        // Which Google services the user switched on (e.g. "gmail,calendar").
+        // null = header missing (older app) = all services allowed.
+        const googleServices = parseGoogleServices(req.headers && req.headers['x-google-services']);
 
         const requestId = (typeof rawRequestId === 'string' || typeof rawRequestId === 'number')
             ? String(rawRequestId).trim().slice(0, 128)
@@ -5427,6 +5432,7 @@ async function handler(req, res) {
 نام کاربر: "${userName || 'دوست من'}"
 `;
 
+        const googleConnectorPrompt = buildGoogleConnectorPrompt(!!googleAccessToken, googleServices);
         systemText += `
 قابلیت‌های واقعی همین اپلیکیشن؛ درباره توانایی/دکمه فقط بر اساس این فهرست جواب بده و اگر چیزی اینجا نیست، صادقانه بگو وجود ندارد:
 - Virtual Voice: دکمه میکروفون کنار نوار پیام، تماس صوتی زنده است نه فقط تبدیل صدا به متن؛ پاسخ در همان تماس با صدای واقعی پخش می‌شود. «Gemini/Gemini Live» نگو؛ نام قابلیت «Virtual Voice» است.
@@ -5437,6 +5443,7 @@ async function handler(req, res) {
 - حافظه بلندمدت برای اطلاعات شخصی/پایدار مثل اسم، مشخصات سیستم و علایق؛ جزئیات پایین‌تر.
 - خلاصه گفتگوهای قبلی برای لحن و زمینه.
 - تاریخچه چنددستگاهی برای حساب‌های واردشده.
+${googleConnectorPrompt.capability}
 `;
 
         if (typeof recentChatsSummary === 'string' && recentChatsSummary.trim()) {
@@ -5506,6 +5513,7 @@ ${userMemoryContext.trim()}
 - جست‌وجوی وب فقط برای اطلاعات به‌روز/زنده مثل قیمت، اخبار و رویدادها؛ نه مفاهیم ثابت. یک‌بار کافی است؛ فقط برای نتیجه ناقص یا سؤال چندبخشی جدا دوباره.
 - هنگام تصمیم به هر ابزار، مخصوصاً جست‌وجوی وب، Function Call باید اولین خروجی باشد؛ مقدمه متنی قبلش نده. بعد از نتیجه پاسخ را عادی و streaming بده.
 - ask_user فقط برای تغییرات اساسی/غیرقابل‌برگشت مثل بازنویسی کامل فایل یا حذف بخش بزرگ کد؛ کار روشن را مستقیم انجام بده.
+${googleConnectorPrompt.tools}
 `;
 
         const reverseSearchAvailableNow = extractUserImages(contents).length > 0 && isReverseImageSearchConfigured();
@@ -5689,6 +5697,7 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
                 const runOne = (variantSystemText, variantKey) =>
                     runAgentLoop({
  googleAccessToken,
+ googleServices,
                         currentModel: MODEL_NAME,
                         currentKey: variantKey,
                         keyIndex: 1,
@@ -5986,6 +5995,7 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
 
                         const agentResult = await runAgentLoop({
  googleAccessToken,
+ googleServices,
                             currentModel,
                             currentKey,
                             keyIndex: geminiKeys.indexOf(currentKey) + 1,
@@ -6419,6 +6429,7 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
                     // to push them over.
                     const agentResult = await runAgentLoop({
  googleAccessToken,
+ googleServices,
                         currentModel,
                         currentKey,
                         keyIndex: geminiKeys.indexOf(currentKey) + 1,
