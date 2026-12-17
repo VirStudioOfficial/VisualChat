@@ -1,6 +1,6 @@
 // pages/api/chat.js
 
-const { GOOGLE_TOOL_DECLARATIONS, isGoogleTool, describeGoogleToolCall, executeGoogleTool } = require('../../lib/googleTools');
+const { GOOGLE_TOOL_DECLARATIONS, isGoogleTool, describeGoogleToolCall, executeGoogleTool } = require('../lib/googleTools');
 
 /*
 |--------------------------------------------------------------------------
