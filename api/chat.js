@@ -4982,6 +4982,9 @@ async function handler(req, res) {
     }
 
     const requestStartedAt = Date.now();
+    // FIX: قطع شدن کلاینت (بستن اپ) نباید کار سرور را بکشد یا با error event بی‌هندلر کرش بدهد؛
+    // سرور کار را تمام می‌کند و نتیجه را با savePendingResponse زیر requestId نگه می‌دارد.
+    try { res.on('error', () => {}); req.on('error', () => {}); } catch (_) {}
 
     try {
         // Basic payload-size guard. req.body is already parsed by the framework
@@ -5891,7 +5894,20 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
         for (const safeModel of ['gemini-3.5-flash-lite', 'gemini-3.6-flash']) {
             if (!modelsToTry.includes(safeModel)) modelsToTry.push(safeModel);
         }
-        log.info('model.chain', { requested: model, chain: modelsToTry });
+        // FEATURE: قفل مدل برای کدنویسی/ویرایش فایل. اگر از اول helium انتخاب شده و
+        // کار کدنویسی است، هرگز به مدل ضعیف‌تر سوییچ نمی‌کنیم؛ به‌جایش همان helium
+        // چند بار (با همه‌ی کلیدها) دوباره تلاش می‌شود و contents/editStates حفظ
+        // می‌ماند تا کار از همان‌جا ادامه پیدا کند. اگر همه شکست خورد، خطا همراه
+        // canContinue/partialFiles برمی‌گردد و کاربر با «ادامه بده» ادامه می‌دهد.
+        const codingSession = !!(fileEditIntent ||
+            ((Array.isArray(archivedFiles) && archivedFiles.length > 0) && looksLikeFileEditIntent(text)));
+        const strictModelLock = codingSession && MODEL_NAME === 'gemini-helium';
+        if (strictModelLock) {
+            const LOCKED_MODEL_ATTEMPTS = Number(process.env.CODING_MODEL_RETRIES) || 4;
+            modelsToTry.length = 0;
+            for (let i = 0; i < LOCKED_MODEL_ATTEMPTS; i++) modelsToTry.push('gemini-helium');
+        }
+        log.info('model.chain', { requested: model, chain: modelsToTry, strictModelLock });
 
         /*
         |--------------------------------------------------------------------------
@@ -6065,7 +6081,10 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
             // safety, it just stops penalizing large-but-healthy streams.
             // FIX: false "all 12 keys exhausted" after just 1-2 tries
             const overallDeadline =
-                Date.now() + Math.min(600000, Math.max(180000, geminiKeys.length * 20000));
+                Math.min(
+                    Date.now() + Math.min(600000, Math.max(180000, geminiKeys.length * 20000)),
+                    requestStartedAt + (Number(process.env.AGENT_HARD_DEADLINE_MS) || 285000)
+                );
 
             let lastError = null;
             // FIX 3 (block-based rewrite): shared across every key/model
@@ -6128,6 +6147,10 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
                     const currentKey =
                         orderedKeys[k];
 
+                    // قفل مدل: بین تلاش‌های مجدد همان مدل کمی مکث (backoff ملایم)
+                    if (strictModelLock && attemptsTried > 0) {
+                        await new Promise(r => setTimeout(r, Math.min(4000, 1000 * attemptsTried)));
+                    }
                     attemptsTried++;
 
                     // Declared OUTSIDE the try so it's always defined by the
