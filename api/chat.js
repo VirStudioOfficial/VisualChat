@@ -3032,6 +3032,7 @@ async function executeRunInBrowser(args, ctx) {
         passed: !!(result && result.passed),
         errorCount: result && Array.isArray(result.errors) ? result.errors.length : null,
         unavailable: !!(result && result.unavailable),
+        error: (result && result.error) ? String(result.error).slice(0, 400) : undefined,
         runNo: brs.runs,
         ms: Date.now() - startedAt
     });
