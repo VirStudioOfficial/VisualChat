@@ -3430,8 +3430,10 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
     const originalFreshFileNames = new Set((Array.isArray(textFiles) ? textFiles : []).map(f => f && f.name).filter(Boolean));
     // FIX: فایل‌های ۵۰۰۰+ خطی
     const MIN_TOOL_ROUNDS = 6;
-    const MAX_TOOL_ROUNDS_CEILING = 40;
-    const ROUNDS_PER_EDITABLE_FILE = 6; // چند apply_edit + یک احتمال retry به‌ازای هر فایل قابل‌ویرایش
+    const MAX_TOOL_ROUNDS_CEILING = 80;
+    const ROUNDS_PER_EDITABLE_FILE = 14; // کدنویسی ۱۰۰۰-۲۰۰۰ خطی = چندین خواندن + چندین apply_edit + retry
+    const ARCHIVE_EDIT_MIN_ROUNDS = 30;  // پیام ادامه‌ای: فایل از آرشیو می‌آید (textFiles خالی)
+    const EDIT_WORK_MIN_ROUNDS = 30; // چند apply_edit + یک احتمال retry به‌ازای هر فایل قابل‌ویرایش
     const FIXED_ROUND_OVERHEAD = 4; // initial orientation + final answer + margin
     let MAX_TOOL_ROUNDS;
     if (fileEditIntent && Array.isArray(textFiles) && textFiles.length > 0) {
@@ -3445,6 +3447,11 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
             estimatedRounds,
             finalMaxToolRounds: MAX_TOOL_ROUNDS
         });
+        MAX_TOOL_ROUNDS = Math.max(MAX_TOOL_ROUNDS, EDIT_WORK_MIN_ROUNDS);
+    } else if ((Array.isArray(archivedFiles) && archivedFiles.length > 0) || (sharedRequestState?.editStates?.size > 0)) {
+        // FIX: بدون ضمیمه‌ی تازه، fileEditIntent=false می‌شد و سقف ۶ می‌ماند
+        // در حالی که مدل با get_archived_file + apply_edit کار طولانی می‌کرد.
+        MAX_TOOL_ROUNDS = ARCHIVE_EDIT_MIN_ROUNDS;
     } else {
         // Non-file-edit turns (plain chat, web_search) never needed a
         // large budget - keep the old modest fixed cap for those.
@@ -3616,10 +3623,32 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
     // retries within one HTTP request) is now done by editStates, read
     // from sharedRequestState at the top of this function.
 
+    // FIX: محافظ زمانی - قبل از اینکه Vercel تابع را بکشد (maxDuration)، کار را
+    // تمیز متوقف می‌کنیم و با canContinue=true کاربر با «ادامه بده» ادامه می‌دهد.
+    // مقدارها را با ENV می‌شود تنظیم کرد (باید کمتر از maxDuration تابع باشند).
+    const SOFT_DEADLINE_MS = Number(process.env.AGENT_SOFT_DEADLINE_MS) || 240000; // دیگر راند جدید شروع نکن
+    const HARD_DEADLINE_MS = Number(process.env.AGENT_HARD_DEADLINE_MS) || 285000; // راند در حال اجرا از این بیشتر نشود
+    const requestT0 = (sharedRequestState && sharedRequestState.requestT0) || agentLoopStartedAt;
+    if (sharedRequestState && !sharedRequestState.requestT0) sharedRequestState.requestT0 = requestT0;
+    let stoppedByTime = false;
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-        const ROUND_TIMEOUT_MS = roundNeedsProjectCreationTime(round)
+        if (round > 0 && (Date.now() - requestT0) >= SOFT_DEADLINE_MS) {
+            stoppedByTime = true;
+            log.warn('agent.soft_deadline_reached', { round, elapsedMs: Date.now() - requestT0 });
+            break;
+        }
+        // FIX: اگر در میانه‌ی کار (مثلاً بعد از get_archived_file) ابزارهای ویرایش فعال شدند، بودجه بالا برود
+        if (editStates && editStates.size > 0 && MAX_TOOL_ROUNDS < EDIT_WORK_MIN_ROUNDS) {
+            MAX_TOOL_ROUNDS = EDIT_WORK_MIN_ROUNDS;
+        }
+        // FIX: وقتی کانتکست بزرگ یا کار ویرایشی در جریان است، TTFB مدل ۲۰-۴۰ ثانیه می‌شود؛ ۶۰ ثانیه کم بود
+        const bigWork = (editStates && editStates.size > 0) || (JSON.stringify(workingContents).length > 50000);
+        let ROUND_TIMEOUT_MS = roundNeedsProjectCreationTime(round)
             ? ROUND_TIMEOUT_PROJECT_CREATION_MS
-            : (roundNeedsMoreTime(round) ? 170000 : 60000);
+            : ((roundNeedsMoreTime(round) || bigWork) ? 170000 : 60000);
+        // راند هیچ‌وقت نباید از زمان باقی‌مانده تا سقف سخت بیشتر شود
+        const remainingMs = Math.max(15000, HARD_DEADLINE_MS - (Date.now() - requestT0));
+        if (ROUND_TIMEOUT_MS > remainingMs) ROUND_TIMEOUT_MS = remainingMs;
         lastToolCallWasArchiveRead = false; // consumed for this round; re-armed below only if this round's own tool call is an archive read
         lastToolCallWasSectionRead = false; // consumed for this round; re-armed below only if this round's own tool call is a section read
         lastToolCallWasNewFileWrite = false; // consumed for this round; re-armed below only if this round's own tool call is write_new_file
@@ -4786,12 +4815,31 @@ responseParts.push({
         round: MAX_TOOL_ROUNDS
     });
     log.warn('agent.tool_loop_limit_hit', { toolCallTally, roundTrace });
+    // FIX: فایل‌های پچ‌شده قبلاً در این مسیر گم می‌شدند و کاربر متنی نمی‌دید
+    const limitEditedFiles = capShowToUserFlag((Array.isArray(textFiles) ? textFiles : [])
+        .filter(f => f && f._patched)
+        .map(f => ({
+            name: f.name,
+            editedName: f._editedName || f.name,
+            content: f.content || '',
+            _isNewFile: f._isNewFile === true,
+            _showToUser: f._showToUser === true
+        })));
+    const limitText = stoppedByTime
+        ? (limitEditedFiles.length
+            ? 'کار طولانی شد و برای جلوگیری از قطع‌شدن، همین‌جا متوقفش کردم. تغییرات انجام‌شده تا اینجا روی فایل اعمال شده و ضمیمه‌ست. روی «ادامه بده» بزن تا از همین‌جا ادامه بدم.'
+            : 'کار طولانی شد و برای جلوگیری از قطع‌شدن، همین‌جا متوقفش کردم. روی «ادامه بده» بزن تا ادامه بدم.')
+        : limitEditedFiles.length
+        ? 'بخشی از تغییرات روی فایل اعمال شد ولی قبل از تموم‌شدن کار به سقف مراحل رسیدم. فایل ویرایش‌شده‌ی فعلی ضمیمه‌ست؛ بنویس «ادامه بده» تا از همین‌جا ادامه بدم.'
+        : 'کار قبل از تموم‌شدن به سقف مراحل رسید و هنوز تغییری اعمال نشده. بنویس «ادامه بده» تا دوباره ادامه بدم.';
+    if (onChunk) { try { onChunk(limitText); } catch (_) {} }
     return {
-        finalText: 'متأسفم، در پردازش این درخواست به مشکل خوردم (تعداد مراحل زیاد شد). می‌تونی دوباره یا واضح‌تر بپرسی؟',
+        finalText: limitText,
         finishReason: 'TOOL_LOOP_LIMIT',
         usage: lastUsage,
         askUser: null,
-        diagnostics: loopLimitTrace
+        diagnostics: loopLimitTrace,
+        ...(limitEditedFiles.length ? { editedFiles: limitEditedFiles } : {})
     };
 }
 
@@ -6312,6 +6360,7 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
                                 ...(truncated && agentResult.partialFiles?.length
                                     ? { partialFiles: agentResult.partialFiles, canContinue: true }
                                     : {}),
+                                ...(agentResult.finishReason === 'TOOL_LOOP_LIMIT' ? { canContinue: true } : {}),
                                 ...(agentResult.editedFiles?.length
                                     ? { editedFiles: agentResult.editedFiles }
                                     : {}),
@@ -6367,6 +6416,7 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
                             ...(truncated && agentResult.partialFiles?.length
                                 ? { partialFiles: agentResult.partialFiles, canContinue: true }
                                 : {}),
+                            ...(agentResult.finishReason === 'TOOL_LOOP_LIMIT' ? { canContinue: true } : {}),
                             ...(agentResult.editedFiles?.length
                                 ? { editedFiles: agentResult.editedFiles }
                                 : {}),
