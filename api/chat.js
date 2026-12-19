@@ -3041,7 +3041,7 @@ async function executeRunInBrowser(args, ctx) {
 
     if (result && result.success) {
         result.note = result.passed
-            ? 'کد بدون خطای زمان اجرا بارگذاری شد. این فقط یعنی خطایی دیده نشد؛ درستی منطق/ظاهر تضمین نمی‌شود، پس بگو «تست کردم و بدون خطا اجرا شد» و ادعای «کاملاً کار می‌کند» نکن.'
+            ? 'کد بدون خطای زمان اجرا بارگذاری شد؛ این فقط یعنی خطایی دیده نشد، نه اینکه درست کار می‌کند. در پاسخ دقیقاً بگو چه چیزی دیده شد و چه چیزی تست نشد: اگر blockedExternalHosts یا missingMediaAssets داشت یا sceneAudit/تصویر ضمیمه مشکلی را نشان می‌داد، همان بخش تست‌نشده یا خراب است. اگر مدل‌ها/فایل‌های اصلی لود نشده‌اند هرگز نگو «بدون خطا اجرا شد» یا «کاملاً کار می‌کند».'
             : 'خطاهای بالا را درست کن (با apply_edit، یا در حالت files با نسخه‌ی اصلاح‌شده‌ی کد) و دوباره run_in_browser را صدا بزن. تا passed:true نشده ادعای سالم‌بودن نکن.';
     }
     return result;
@@ -3830,6 +3830,20 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
     const roundTrace = [];
     const toolTimings = []; // LATENCY DIAG: [{round, tool, toolMs}]
     const toolCallTally = {}; // name -> شمارنده‌ی کل در این درخواست
+    let screenshotsSentToModel = 0; // سقف تعداد تصویر رندر که به مدل می‌رسد (هزینه‌ی توکن)
+    // DIAG: وضعیت تاریخچه‌ای که واقعاً به مدل می‌رسد (برای مشکل «صفحه‌ی قبلی/سوال قبلی یادش رفته»)
+    try {
+        const turns = Array.isArray(contents) ? contents : [];
+        let imgParts = 0, textChars = 0, modelChars = 0, imgInLastUser = 0;
+        turns.forEach((c, idx) => {
+            const parts = (c && Array.isArray(c.parts)) ? c.parts : [];
+            for (const pt of parts) {
+                if (pt && pt.inlineData) { imgParts++; if (idx === turns.length - 1) imgInLastUser++; }
+                if (pt && typeof pt.text === 'string') { textChars += pt.text.length; if (c.role === 'model') modelChars += pt.text.length; }
+            }
+        });
+        log.info('history.stats', { turns: turns.length, inlineDataParts: imgParts, inlineDataInLastUser: imgInLastUser, textChars, modelTextChars: modelChars });
+    } catch (_) {}
     // FIX: scattered-pattern gate re-firing on every key/model retry
     if (sharedRequestState && typeof sharedRequestState.scatteredPatternProbed !== 'boolean') {
         sharedRequestState.scatteredPatternProbed = false;
@@ -4959,6 +4973,7 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
         });
 
         const responseParts = [];
+        const screenshotParts = [];
         let earlyAskUser = null;
 
         // FIX (root cause of "بررسی ساختار فایل" چندبار تکرار می‌شود و
@@ -5148,6 +5163,21 @@ if (call.name === 'read_file_section' && result && !result.error) {
     };
 }
 
+// FEATURE: اسکرین‌شات رندر صحنه (run_in_browser) - base64 را از JSON مدل بیرون می‌کشیم و به‌صورت تصویر می‌فرستیم
+if (call.name === 'run_in_browser' && result && typeof result.screenshot === 'string') {
+    const { screenshot: _shot, ...restNoShot } = result;
+    responseForModel = restNoShot;
+    if (process.env.SEND_SCREENSHOT_TO_MODEL !== '0' && screenshotsSentToModel < 3) {
+        screenshotsSentToModel++;
+        responseForModel = {
+            ...restNoShot,
+            screenshotNote: 'تصویر واقعی رندر صحنه بعد از همین پیام پیوست شده. نگاهش کن: اشیا باید دیده شوند، کاراکتر در T-pose یا فرو رفته در زمین یا ریز/غول‌پیکر نباشد و صحنه سیاه/خالی نباشد. اگر مشکلی دیدی علتش را پیدا کن و درست کن؛ مدل را حذف یا با Box جایگزین نکن.'
+        };
+        screenshotParts.push({ text: `[تصویر رندر نتیجه‌ی ${call.name}]` });
+        screenshotParts.push({ inlineData: { mimeType: 'image/jpeg', data: _shot } });
+    }
+}
+
 responseParts.push({
                 functionResponse: {
                     name: call.name,
@@ -5167,7 +5197,7 @@ responseParts.push({
 
         workingContents.push({
             role: 'user',
-            parts: responseParts
+            parts: screenshotParts.length ? [...responseParts, ...screenshotParts] : responseParts
         });
         // loop continues: send the tool result(s) back to the model for round 2+
     }
@@ -6091,6 +6121,12 @@ ${userMemoryContext.trim()}
 - ask_user فقط برای تغییرات اساسی/غیرقابل‌برگشت مثل بازنویسی کامل فایل یا حذف بخش بزرگ کد؛ کار روشن را مستقیم انجام بده.
 ${buildThreeModelsPrompt()}
 ${googleConnectorPrompt.tools}
+
+اصول کار (مهم):
+- مدرک قبل از ادعا: وقتی مشکلی (ظاهری/منطقی) هست و علتش معلوم نیست، آن را «فرضیه» بنامیم و اول اندازه بگیر (console.log، sceneAudit، خروجی run_in_browser، تصویر ضمیمه). تا مدرکی نداری نگو «مشکل پیدا و درست شد». با حدس کاربر هم‌نظر شدن مدرک حساب نمی‌شود؛ حدسش را هم مثل فرضیه‌ی خودت آزمایش کن.
+- صداقت درباره‌ی تست: فقط چیزی را «تست‌شده» بگو که واقعاً دیده شده. اگر بخشی (مثل لود مدل‌ها، فایل‌های خارجی) در تست اجرا نشد یا مسدود بود، همان را صریح بگو؛ جمله‌ی کلی «بدون خطا اجرا شد» در این حالت ممنوع است.
+- ویرایش کوچک: اگر نسخه‌ی قبلی بخش‌هایی را درست انجام می‌داد، فقط همان تابع/بخش خراب را تغییر بده؛ فایل را از صفر بازنویسی نکن تا چیزی که کار می‌کرد خراب نشود. بعد از تغییر، دوباره اجرا و اندازه بگیر.
+- حافظه‌ی کار چندمرحله‌ای: وقتی کاربر چند صفحه/فایل/سوال را پشت‌سرهم می‌فرستد (مثلاً سوال‌های یک برگه)، آخر هر پاسخ یک خط وضعیت بنویس، مثل «حل‌شده: ۱–۶، ۷ (صفحه‌ی ۲) | هنوز ندیده‌ام: ۸». قبل از اینکه بگویی سوالی/بخشی نیست یا از کاربر چیزی بخواهی، اول همین خط‌های وضعیت و جواب‌های قبلی خودت را در گفتگو بخوان؛ اگر قبلاً حل کرده‌ای، همان را نشان بده و دوباره درخواست نکن. اگر تصویر یا فایل نوبت‌های قبلی دیگر پیوست نیست ولی جوابش در گفتگو هست، به همان جواب تکیه کن.
 `;
 
         const reverseSearchAvailableNow = extractUserImages(contents).length > 0 && isReverseImageSearchConfigured();
