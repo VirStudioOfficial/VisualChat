@@ -3035,6 +3035,15 @@ async function executeRunInBrowser(args, ctx) {
         errorCount: result && Array.isArray(result.errors) ? result.errors.length : null,
         unavailable: !!(result && result.unavailable),
         error: (result && result.error) ? String(result.error).slice(0, 400) : undefined,
+        errors: result && Array.isArray(result.errors)
+            ? result.errors.slice(0, 12).map(e => {
+                if (e && typeof e === 'object') {
+                    const msg = e.message || e.text || e.error || e.msg || JSON.stringify(e);
+                    return { kind: e.kind || e.type || null, msg: String(msg).slice(0, 120) };
+                }
+                return { kind: null, msg: String(e).slice(0, 120) };
+            })
+            : undefined,
         runNo: brs.runs,
         ms: Date.now() - startedAt
     });
