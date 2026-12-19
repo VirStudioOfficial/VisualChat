@@ -9,7 +9,12 @@
     "lint": "node -c server.js && node -c api/chat.js"
   },
   "dependencies": {
+    "@sparticuz/chromium": "^158.0.1",
     "express": "^5.2.1",
+    "puppeteer-core": "^26.3.0",
     "redis": "^4.7.0"
+  },
+  "engines": {
+    "node": "22.x"
   }
 }
