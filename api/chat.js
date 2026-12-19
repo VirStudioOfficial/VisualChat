@@ -2759,6 +2759,13 @@ function getFileLanguageFromName(fileName) {
 function validatePatchedContent(content, fileName) {
     const language = getFileLanguageFromName(fileName);
     if (language === 'javascript') {
+        // FIX: ماژول‌های ES (import/export)، .mjs و JSX با new Function پارس نمی‌شوند و
+        // خطای سینتکس کاذب می‌دادند. پارس استاتیک برای آن‌ها رد می‌شود؛ خطای واقعی
+        // سینتکس را run_in_browser (Chromium واقعی) می‌گیرد.
+        if (/\.(mjs|jsx)$/i.test(String(fileName || '')) ||
+            /^\s*(?:import\s*(?:[\w*{'"])|export\s+(?:default|const|let|var|function|class|async|\{|\*))/m.test(content)) {
+            return { valid: true };
+        }
         try {
             new Function(content);
         } catch (error) {
@@ -2783,7 +2790,7 @@ function validatePatchedContent(content, fileName) {
             /<(script)\b([^>]*)>([\s\S]*?)<\/script>/gi,
             (full, tagName, attrs, inner) => {
                 const isExternal = /\bsrc\s*=/i.test(attrs);
-                const isNonJs = /\btype\s*=\s*["'](?!(?:text\/javascript|application\/javascript|module)["'])[^"']*["']/i.test(attrs);
+                const isNonJs = /\btype\s*=\s*["'](?!(?:text\/javascript|application\/javascript)["'])[^"']*["']/i.test(attrs);
                 if (!isExternal && !isNonJs && inner.trim()) {
                     try {
                         new Function(inner);
