@@ -5090,6 +5090,9 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
             }
 
             const toolCallStartedAt = Date.now();
+            // FIX: سقف ۶ مرحله‌ی چت عادی برای «لیست مدل‌ها + گرفتن مدل‌ها + نوشتن بازی» کافی نیست
+            // (هر ابزار یک مرحله است و مدل سبک جدا جدا صدا می‌زند) - مرحله‌ی نهایی جواب می‌سوخت.
+            if (isThreeTool(call.name) && MAX_TOOL_ROUNDS < 14) MAX_TOOL_ROUNDS = 14;
             const result = isThreeTool(call.name)
                 ? await executeThreeTool(call.name, call.args)
                 : isGoogleTool(call.name)
