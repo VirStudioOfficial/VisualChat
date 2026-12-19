@@ -22,7 +22,8 @@ const THINK_LEVEL_MAP = {
 const THINKING_MODEL_DEFAULTS = {
     'gemini-3.5-flash-lite': null,
     'gemini-3.6-flash': 'low',
-    'gemini-4-hydrogen': 'low'
+    'gemini-4-hydrogen': 'low',
+    'gemini-helium': 'low'
 };
 
 /*
@@ -5396,6 +5397,7 @@ async function handler(req, res) {
             MODEL_NAME === 'gemini-3.5-flash-lite' ? 'Virtual Bot 1.1' :
             MODEL_NAME === 'gemini-3.6-flash' ? 'Virtual Bot 1.6' :
             MODEL_NAME === 'gemini-4-hydrogen' ? 'Virtual Bot 1.8' :
+            MODEL_NAME === 'gemini-helium' ? 'Virtual Bot 1.9' :
             'Virtual Bot';
 
         systemText = `
@@ -5625,6 +5627,12 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
             modelsToTry.push(
                 'gemini-3.5-flash-lite'
             );
+        }
+
+        // Gemini Helium: اگر ناموجود/شلوغ بود اول Hydrogen، بعد lite.
+        if (MODEL_NAME === 'gemini-helium') {
+            modelsToTry.push('gemini-4-hydrogen');
+            modelsToTry.push('gemini-3.5-flash-lite');
         }
 
         // Gemini 4 Hydrogen: اگر ناموجود/شلوغ بود مستقیم lite (3.6 خودش معمولاً شلوغ است).
