@@ -2929,9 +2929,60 @@ function shouldForceBrowserRun(textFiles, editStates) {
     });
 }
 
+// گیت اجباری حالت inline: از کدِ داخل متن پاسخ (بلوک‌های ```) فایل‌های وب قابل‌اجرا می‌سازد.
+// فقط وقتی یک بلوک HTML کامل باشد خروجی می‌دهد؛ JS/CSS تنها (بدون HTML) قابل‌اجرا نیست و null برمی‌گرداند.
+function extractInlineWebFiles(text) {
+    if (typeof text !== 'string' || text.indexOf('```') === -1) return null;
+    const blocks = [];
+    const re = /```([a-zA-Z0-9_+-]*)[^\n]*\n([\s\S]*?)```/g;
+    let m;
+    while ((m = re.exec(text)) && blocks.length < 20) {
+        blocks.push({ lang: (m[1] || '').toLowerCase(), code: m[2], before: text.slice(Math.max(0, m.index - 160), m.index) });
+    }
+    if (!blocks.length) return null;
+    const htmlLike = /<!doctype html|<html[\s>]|<body[\s>]|<canvas[\s>]|<script[\s>]/i;
+    const htmlBlocks = blocks.filter(b => ['html', 'htm', ''].includes(b.lang) && b.code.length >= 150 && htmlLike.test(b.code));
+    if (!htmlBlocks.length) return null;
+    const entry = htmlBlocks.reduce((a, b) => (b.code.length > a.code.length ? b : a));
+    const hintName = (b, exts) => {
+        const tail = b.before.split('\n').slice(-2).join('\n');
+        const hits = tail.match(new RegExp('[\\w\\-./]+\\.(?:' + exts + ')\\b', 'g'));
+        return hits ? hits[hits.length - 1] : null;
+    };
+    const files = [{ name: hintName(entry, 'html?') || 'index.html', content: entry.code }];
+    const isLocal = (u) => u && !/^(https?:)?\/\//i.test(u) && !/^data:/i.test(u);
+    const jsRefs = [...entry.code.matchAll(/<script[^>]+src=["']([^"']+)["']/gi)].map(x => x[1]).filter(isLocal);
+    const cssRefs = [...entry.code.matchAll(/<link[^>]+href=["']([^"']+\.css[^"']*)["']/gi)].map(x => x[1]).filter(isLocal);
+    const used = new Set([files[0].name]);
+    const place = (b, refs, exts) => {
+        let name = hintName(b, exts);
+        if (!name) name = refs.find(r => !used.has(r.replace(/^\.\//, '')));
+        if (!name) return;
+        name = name.replace(/^\.\//, '').split('?')[0];
+        if (used.has(name)) return;
+        used.add(name);
+        files.push({ name, content: b.code });
+    };
+    for (const b of blocks) {
+        if (b === entry || b.code.length < 30) continue;
+        if (['js', 'javascript', 'mjs'].includes(b.lang)) place(b, jsRefs, 'm?js');
+        else if (b.lang === 'css') place(b, cssRefs, 'css');
+    }
+    const total = files.reduce((n, f) => n + f.content.length, 0);
+    return total <= 400000 ? files : null;
+}
+
 async function executeRunInBrowser(args, ctx) {
     const key = (ctx && (ctx.editStates || ctx.textFiles || ctx.searchCache)) || null;
     const brs = key ? getBrowserRunState(key) : { runs: 0, lastSig: null, unavailable: false };
+
+    // گیت inline قبلاً همین کد را اجرا کرده و خطا داشته؛ همان نتیجه را بدون اجرای دوباره به مدل بده
+    if (brs.inlineCache && Array.isArray(args && args.files) && args.files.length > 0 &&
+        browserProjectSignature(args.files.filter(f => f && typeof f.name === 'string' && typeof f.content === 'string')) === brs.inlineCache.sig) {
+        const cached = brs.inlineCache.result;
+        brs.inlineCache = null;
+        return cached;
+    }
 
     if (brs.unavailable) {
         return {
@@ -2971,6 +3022,8 @@ async function executeRunInBrowser(args, ctx) {
 
     // امضای فایل‌های پروژه (نه حالت inline) برای گیت: اگر تغییری نکند، دوباره اجباری اجرا نمی‌شود
     brs.lastSig = browserProjectSignature(projectFiles);
+    if (inline.length > 0) brs.lastInlineSig = browserProjectSignature(inline);
+    if (result && result.passed) brs.passedOnce = true;
     if (result && result.unavailable) brs.unavailable = true;
 
     log.info('agent.tool.run_in_browser', {
@@ -3639,7 +3692,13 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
     // caller همان contents را - حالا شامل تمام round های موفقِ قبل از خطا -
     // به عنوان ورودی attempt بعدی پاس می‌دهد و ادامه از همان‌جا شروع می‌شود،
     // نه از صفر.
-    let workingContents = contents;
+    // ریجنریت/ادامه: یادداشت‌های «تست کردم/تست کار نکرد» پاسخ‌های قبلیِ خودِ سیستم را از تاریخچه حذف کن
+    // تا مدل آن‌ها را بدون اجرای واقعی کپی نکند.
+    let workingContents = Array.isArray(contents) ? contents.map(c => (c && c.role === 'model' && Array.isArray(c.parts))
+        ? { ...c, parts: c.parts.map(p => (p && typeof p.text === 'string')
+            ? { ...p, text: p.text.replace(/\n*(?:✅ تست کردم و بدون خطا اجرا شد\.|⚠️ تست توی محیطم کار نکرد و کد اجرا نشد\.)/g, '') }
+            : p) }
+        : c) : contents;
     // If the outer handler is retrying Gemini after a search already happened,
     // keep the first search result available to the replacement model without
     // exposing web_search (or any other tool) again. This preserves key/model
@@ -4082,12 +4141,52 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
         // FIX: duplicated-looking paragraphs on file-edit turns
         let pendingEditClosingText = '';
 
+        // گیت inline: تا پایان راند، متنِ بعد از اولین ``` را نگه می‌داریم تا اگر کد وب خطا داشت
+        // نسخه‌ی خراب به کاربر نشان داده نشود و بعد دوباره تکرار نشود.
+        const inlineGateArmed = !disableTools && !searchIntent && !scopedSearchState.used && (() => {
+            const b = getBrowserRunState(editStates || textFiles);
+            return !b.unavailable && b.runs < MAX_BROWSER_RUNS_PER_REQUEST && (b.inlineGateRuns || 0) < 2;
+        })();
+        let inlineHoldActive = false;
+        let pendingInlineCodeText = '';
+        let inlineTickCarry = '';
+        const handleInlineGateText = (text) => {
+            if (inlineHoldActive) { pendingInlineCodeText += text; return; }
+            const t = inlineTickCarry + text;
+            inlineTickCarry = '';
+            const f = t.indexOf('```');
+            if (f !== -1) {
+                inlineHoldActive = true;
+                emitStreamText(t.slice(0, f));
+                pendingInlineCodeText = t.slice(f);
+                return;
+            }
+            const tail = t.match(/`{1,2}$/);
+            if (tail) {
+                inlineTickCarry = tail[0];
+                emitStreamText(t.slice(0, t.length - tail[0].length));
+                return;
+            }
+            emitStreamText(t);
+        };
+        const flushInlineHold = () => {
+            const held = inlineTickCarry + pendingInlineCodeText;
+            inlineTickCarry = ''; pendingInlineCodeText = ''; inlineHoldActive = false;
+            if (held) emitStreamText(held);
+        };
+        const discardInlineHold = () => { inlineTickCarry = ''; pendingInlineCodeText = ''; inlineHoldActive = false; };
+
         const handleStreamText = (text) => {
             const hasUnverifiedEdits = !!(fileEditIntent && editStates && editStates.size > 0 &&
                 [...editStates.values()].some(s => s.editCount > 0 && !s.verified));
 
             if (hasUnverifiedEdits && !sawFunctionCall) {
                 pendingEditClosingText += text;
+                return;
+            }
+
+            if (inlineGateArmed && !sawFunctionCall) {
+                handleInlineGateText(text);
                 return;
             }
 
@@ -4508,6 +4607,72 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
                         isRegex: true
                     }
                 });
+            }
+        }
+
+        // ENFORCEMENT (گیت اجباری حالت inline): وقتی مدل کد وب کامل را داخل متن پاسخ می‌دهد (بدون فایل)
+        // و خودش run_in_browser با files را صدا نزده، همان کد را از بلوک‌های ``` درمی‌آوریم و واقعاً
+        // اجرا می‌کنیم. پاس شد → متن نگه‌داشته‌شده + یک خط تست نشان داده می‌شود (بدون تولید دوباره‌ی کد).
+        // خطا داشت → متن خراب حذف می‌شود و نتیجه‌ی اجرا (همان نتیجه، بدون اجرای دوباره) به مدل برمی‌گردد
+        // تا کد را اصلاح کند. سقف: ۲ بار فعال‌شدن گیت و MAX_BROWSER_RUNS_PER_REQUEST.
+        if (inlineGateArmed) {
+            const brsI = getBrowserRunState(editStates || textFiles);
+            let inlineNote = '';
+            let discardHeld = false;
+            if (functionCalls.length === 0) {
+                const stopOk = !finishReason || finishReason === 'STOP';
+                const timeLeftOkI = (Date.now() - requestT0) < (SOFT_DEADLINE_MS - 60000);
+                const inlineFiles = (stopOk && timeLeftOkI && !brsI.unavailable &&
+                    brsI.runs < MAX_BROWSER_RUNS_PER_REQUEST && (brsI.inlineGateRuns || 0) < 2)
+                    ? extractInlineWebFiles(textParts.join('')) : null;
+                if (inlineFiles) {
+                    const sigI = browserProjectSignature(inlineFiles);
+                    if (sigI !== brsI.lastInlineSig) {
+                        brsI.inlineGateRuns = (brsI.inlineGateRuns || 0) + 1;
+                        log.info('agent.inline_browser_gate.forced', { round, files: inlineFiles.map(f => f.name), runs: brsI.runs });
+                        if (onStep) {
+                            try { onStep('در حال اجرای کد در مرورگر', 'run_in_browser'); } catch (_) {}
+                        }
+                        const resI = await executeRunInBrowser({ files: inlineFiles }, { textFiles, editStates, searchCache });
+                        if (resI && resI.passed) {
+                            inlineNote = '\n\n✅ تست کردم و بدون خطا اجرا شد.';
+                        } else if (resI && resI.unavailable) {
+                            inlineNote = '\n\n⚠️ تست توی محیطم کار نکرد و کد اجرا نشد.';
+                        } else {
+                            brsI.inlineCache = { sig: sigI, result: resI };
+                            functionCalls.push({ name: 'run_in_browser', args: { files: inlineFiles } });
+                            discardHeld = true;
+                            pendingEditClosingText = '';
+                        }
+                    }
+                }
+            } else if (functionCalls.some(c => c && c.name === 'run_in_browser')) {
+                // خود مدل اجرا را صدا زد؛ کد نگه‌داشته‌شده در پاسخ نهایی دوباره می‌آید
+                discardHeld = true;
+            }
+            if (discardHeld) {
+                discardInlineHold();
+            } else {
+                flushInlineHold();
+                if (inlineNote) {
+                    emitStreamText(inlineNote);
+                    textParts.push(inlineNote);
+                }
+            }
+        }
+
+        // GUARD (ادعای دروغِ تست): اگر متن نهایی می‌گوید تست/اجرا کردم ولی در این درخواست هیچ اجرای
+        // واقعیِ موفقی ثبت نشده، یک اصلاحیه‌ی صریح به پاسخ اضافه می‌شود.
+        if (functionCalls.length === 0) {
+            const brsC = getBrowserRunState(editStates || textFiles);
+            const finalSoFar = textParts.join('');
+            const claimsTested = /(تست\s*کردم|اجرا\s*کردم|(?:بدون\s*خطا|موفقیت)\s*اجرا\s*شد|کاملاً\s*کار\s*می‌?کند|\b(?:I|I've)\s+(?:tested|ran)\b)/i.test(finalSoFar);
+            const honestAboutIt = /(تست\s*توی\s*محیطم\s*کار\s*نکرد|کد\s*اجرا\s*نشد|این\s*خطا\s*هنوز\s*مونده)/.test(finalSoFar);
+            if (claimsTested && !honestAboutIt && !brsC.passedOnce) {
+                const fix = '\n\n⚠️ اصلاح: در این پاسخ کد واقعاً توی مرورگر اجرا نشد؛ جمله‌ی «تست کردم» بالا درست نیست.';
+                log.warn('agent.false_test_claim', { round, runs: brsC.runs });
+                emitStreamText(fix);
+                textParts.push(fix);
             }
         }
 
