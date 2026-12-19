@@ -1294,6 +1294,39 @@ function nextEditedFileName(originalName) {
     return `${base}_edited${ext}`;
 }
 
+// FEATURE: نام‌گذاری یکتا - اگر نامِ تحویلیِ یک فایل قبلاً در این گفتگو استفاده شده
+// (آرشیو یا فایل‌های همین درخواست)، همان نام با « (1)» کنارش می‌آید و در تکرار
+// بعدی «(2)»، «(3)» و... تا هیچ فایلی با فایل قبلی هم‌نام نشود.
+function makeUniqueFileName(desired, used) {
+    const name = String(desired || '').trim();
+    if (!name || !(used instanceof Set) || !used.has(name)) return name;
+    const dot = name.lastIndexOf('.');
+    const slash = name.lastIndexOf('/');
+    const hasExt = dot > slash + 1 && dot < name.length - 1;
+    const base0 = hasExt ? name.slice(0, dot) : name;
+    const ext = hasExt ? name.slice(dot) : '';
+    const base = base0.replace(/ \(\d+\)$/, '');
+    for (let n = 1; n < 1000; n++) {
+        const candidate = `${base} (${n})${ext}`;
+        if (!used.has(candidate)) return candidate;
+    }
+    return `${base} (${Date.now()})${ext}`;
+}
+
+// همه‌ی نام‌هایی که در این گفتگو قبلاً استفاده شده: کل آرشیو (usedFileNames که
+// کلاینت می‌فرستد)، فایل‌های آرشیوِ همراه درخواست، و فایل‌های همین درخواست
+// (نام اصلی و نام تحویلی).
+function collectUsedFileNames(ctx) {
+    const used = new Set();
+    const add = n => { if (typeof n === 'string' && n) used.add(n); };
+    (ctx && Array.isArray(ctx.usedFileNames) ? ctx.usedFileNames : []).forEach(add);
+    (ctx && Array.isArray(ctx.archivedFiles) ? ctx.archivedFiles : []).forEach(f => f && add(f.name));
+    (ctx && Array.isArray(ctx.textFiles) ? ctx.textFiles : []).forEach(f => {
+        if (f) { add(f.name); add(f._editedName); }
+    });
+    return used;
+}
+
 /*
 |--------------------------------------------------------------------------
 | Transactional patch engine
@@ -2368,7 +2401,7 @@ const GEMINI_TOOLS = [
                     'می‌دهد (مثلاً «همون فایلی که قبلاً فرستادم رو ویرایش کن» یا «توی اون فایل دنبال X ' +
                     'بگرد») - نه صرفاً وقتی اسم فایل یک‌بار در گفتگو ذکر شده. اسم فایل‌های موجود در آرشیو ' +
                     'این گفتگو در پرامپت سیستم به تو داده شده است. اگر هدف کاربر ویرایش این فایل است، ' +
-                    'این ابزار خودش فایل را برای ویرایش فعال می‌کند و محتوای کامل آن را در نتیجه برمی‌گرداند - ' +
+                    'این ابزار خودش فایل را برای ویرایش فعال می‌کند و محتوای فایل را مثل فایل تازه‌ضمیمه‌شده در نتیجه برمی‌گرداند: فایل کوچک کامل، فایل بزرگ (بیش از ۴۰۰ خط) فقط ۶۰ خط اول - بقیه را با find_in_file و read_file_section بخوان - ' +
                     'بعد از آن دقیقاً طبق همان قوانین ویرایش فایل (apply_edit با search/replace) که برای ' +
                     'فایل‌های تازه‌ضمیمه‌شده داری عمل کن.',
                 parameters: {
@@ -2377,6 +2410,26 @@ const GEMINI_TOOLS = [
                         name: {
                             type: 'string',
                             description: 'نام دقیق فایلی که محتوایش لازم است (باید دقیقاً با یکی از نام‌های آرشیو مطابقت داشته باشد).'
+                        }
+                    },
+                    required: ['name']
+                }
+            },
+            {
+                // FEATURE: present_file - تحویل دوباره‌ی آخرین نسخه‌ی یک فایل
+                name: 'present_file',
+                description:
+                    'آخرین نسخه‌ی یک فایل (ویرایش‌شده در همین درخواست، یا از آرشیو این گفتگو) را به‌صورت ' +
+                    'کارت دانلود به کاربر تحویل می‌دهد - بدون این‌که محتوا در متن پاسخ چاپ شود. فقط وقتی ' +
+                    'صدا بزن که کاربر صریحاً خواسته فایل را دوباره بگیرد/دانلود کند («فایل رو دوباره بده»، ' +
+                    '«آخرین نسخه رو بفرست»، «فایلم کجاست؟») یا وقتی ویرایش‌ها در پیام قبلی به‌خاطر خطا/محدودیت ' +
+                    'تحویل داده نشده‌اند. برای ویرایش فایل از apply_edit استفاده کن، نه این ابزار.',
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        name: {
+                            type: 'string',
+                            description: 'نام دقیق فایل (از فایل‌های همین درخواست یا لیست آرشیو این گفتگو).'
                         }
                     },
                     required: ['name']
@@ -2635,6 +2688,9 @@ function describeToolCall(name, args) {
     if (name === 'get_archived_file') {
         return `دارم فایل «${(args && args.name) || ''}» رو از آرشیو این گفتگو می‌خونم...`;
     }
+    if (name === 'present_file') {
+        return `دارم آخرین نسخه‌ی فایل «${(args && args.name) || ''}» رو برای تحویل آماده می‌کنم...`;
+    }
     return 'در حال انجام یک مرحله...';
 }
 
@@ -2748,7 +2804,79 @@ function validatePatchedContent(content, fileName) {
     return { valid: true }; // unknown/other file types: no structural check available, accept as-is
 }
 
+// FEATURE: ذخیره‌ی پیشرفت ویرایش - فایل‌هایی که تا همین لحظه واقعاً تغییر کرده‌اند
+// (apply_edit موفق / write_new_file / present_file) به همان شکل editedFiles.
+// در مسیرهای خطا (کلیدها تمام شد، timeout، سهمیه) به کلاینت فرستاده می‌شود تا
+// ویرایش‌های انجام‌شده گم نشوند و «ادامه بده» از آخرین وضعیت واقعی شروع شود.
+function collectPartialEditedFiles(textFiles) {
+    return capShowToUserFlag((Array.isArray(textFiles) ? textFiles : [])
+        .filter(f => f && f._patched)
+        .map(f => ({
+            name: f.name,
+            editedName: f._editedName || f.name,
+            content: f.content || '',
+            _isNewFile: f._isNewFile === true,
+            _showToUser: f._showToUser === true
+        })));
+}
+
+// آستانه‌ی «فایل بزرگ»: هم برای فایل تازه‌ضمیمه‌شده (runAgentLoop) و هم برای فایل
+// آرشیوشده (get_archived_file) یکسان است تا رفتار دو مسیر یکی بماند.
+const LARGE_FILE_LINE_THRESHOLD = 400;
+const OUTLINE_PREVIEW_LINES = 60;
+
 async function executeToolCall(name, args, ctx) {
+    if (name === 'present_file') {
+        const reqName = String((args && args.name) || '').trim();
+        if (!reqName) return { success: false, error: 'نام فایل را مشخص کن.' };
+        const baseOf = n => String(n || '').split('/').pop();
+        const textFiles = (ctx && Array.isArray(ctx.textFiles)) ? ctx.textFiles : null;
+        const editStates = ctx && ctx.editStates;
+        if (!textFiles) return { success: false, error: 'تحویل فایل در این مسیر پشتیبانی نمی‌شود.' };
+
+        // ۱) فایلی که همین الان در درخواست هست (تازه‌ضمیمه، ویرایش‌شده یا قبلاً promote شده)
+        let target = textFiles.find(f => f && (f.name === reqName || f._editedName === reqName))
+            || textFiles.find(f => f && baseOf(f.name) === baseOf(reqName));
+
+        // ۲) در غیر این صورت از آرشیو گفتگو
+        if (!target) {
+            const archive = (ctx && Array.isArray(ctx.archivedFiles)) ? ctx.archivedFiles : [];
+            const found = archive.find(f => f && f.name === reqName)
+                || archive.find(f => f && baseOf(f.name) === baseOf(reqName));
+            if (!found) {
+                return { success: false, error: `فایلی با نام «${reqName}» پیدا نشد (نه در این درخواست، نه در آرشیو این گفتگو).` };
+            }
+            target = { name: found.name, content: found.content || '', mode: 'text' };
+            textFiles.push(target);
+            if (editStates && !editStates.has(target.name)) {
+                editStates.set(target.name, createFileEditState(target));
+            }
+        }
+
+        // محتوای فعلی (آخرین ویرایش) از editStates؛ همان محتوایی که تحویل می‌شود.
+        const st = editStates && editStates.get(target.name);
+        if (st && typeof st.content === 'string') target.content = st.content;
+
+        // تحویل = قرار گرفتن در editedFiles با همین نام. اگر قبلاً ویرایش شده، نامِ
+        // ویرایش‌شده حفظ می‌شود؛ اگر دست‌نخورده است، همان نام اصلی (بدون _edited).
+        target._patched = true;
+        target._editedName = target._editedName || target.name;
+        target._showToUser = true;
+
+        log.info('agent.tool.present_file', {
+            name: target.name,
+            editedName: target._editedName,
+            contentLen: (target.content || '').length
+        });
+        return {
+            success: true,
+            file: target.name,
+            deliveredAs: target._editedName,
+            totalLines: String(target.content || '').split(/\r?\n/).length,
+            note: 'کارت دانلود این فایل به کاربر تحویل داده می‌شود. محتوای فایل را در متن پاسخ تکرار نکن؛ فقط یک جمله‌ی کوتاه بگو که فایل آماده است.'
+        };
+    }
+
     if (name === 'get_archived_file') {
         const fileName = (args && args.name) || '';
         const archive = (ctx && Array.isArray(ctx.archivedFiles)) ? ctx.archivedFiles : [];
@@ -2828,10 +2956,29 @@ async function executeToolCall(name, args, ctx) {
 
         if (alreadyPromoted && editStates) {
             const state = editStates.get(found.name);
+            const fullContent = state ? state.content : (found.content || '');
+            const totalLines = fullContent.split(/\r?\n/).length;
+            // فایل بزرگ: دقیقاً مثل فایل تازه‌ضمیمه‌شده فقط OUTLINE_PREVIEW_LINES خط اول؛
+            // بقیه با find_in_file / read_file_section خوانده می‌شود. apply_edit روی
+            // محتوای کامل (editStates) کار می‌کند، پس ویرایش تغییری نمی‌کند.
+            if (totalLines > LARGE_FILE_LINE_THRESHOLD) {
+                log.info('agent.tool.get_archived_file.large_preview', {
+                    name: found.name,
+                    totalLines,
+                    previewLines: OUTLINE_PREVIEW_LINES
+                });
+                return {
+                    name: found.name,
+                    promotedToBlockEditing: true,
+                    totalLines,
+                    preview: fullContent.split(/\r?\n/).slice(0, OUTLINE_PREVIEW_LINES).join('\n'),
+                    note: `این فایل آرشیوشده بزرگ است (${totalLines} خط) و فقط ${OUTLINE_PREVIEW_LINES} خط اول آن در preview آمده، نه کل فایل. فایل برای ویرایش فعال شده، دقیقاً مثل فایل تازه‌ضمیمه‌شده. قبل از هر apply_edit: اول find_in_file را با عبارت/regex مرتبط با درخواست کاربر صدا بزن تا خط‌های دقیق را پیدا کنی، اگر لازم بود با read_file_section (startLine/endLine از نتیجه‌ی find_in_file) چند خط اطراف را ببین، و search را از همان نتیجه کپی کن - هرگز حدس نزن. اگر فقط برای مطالعه می‌خوانی هم همین دو ابزار را برای بقیه‌ی فایل به‌کار ببر.`
+                };
+            }
             return {
                 name: found.name,
                 promotedToBlockEditing: true,
-                content: state ? state.content : (found.content || ''),
+                content: fullContent,
                 note: 'این فایل آرشیوشده حالا برای ویرایش فعال شده - محتوای کامل آن (بدون برش) بالا برگردانده شد، دقیقاً مثل فایلی که تازه ضمیمه شده باشد. اگر کاربر خواسته این فایل ویرایش شود، طبق قوانین ویرایش فایل (apply_edit با search/replace → در صورت لزوم verify_file) پیش برو. اگر فقط برای مطالعه/پاسخ به سؤال لازمش داشتی (نه ویرایش)، همین محتوا را بخوان.'
             };
         }
@@ -3008,7 +3155,14 @@ async function executeToolCall(name, args, ctx) {
 
         found.content = state.content;
         found._patched = true;
-        found._editedName = found._editedName || nextEditedFileName(found.name || fileName);
+        let nameNote = null;
+        if (!found._editedName) {
+            const wanted = nextEditedFileName(found.name || fileName);
+            found._editedName = makeUniqueFileName(wanted, collectUsedFileNames(ctx));
+            if (found._editedName !== wanted) {
+                nameNote = `نام «${wanted}» قبلاً در این گفتگو استفاده شده بود، پس فایل با نام «${found._editedName}» تحویل می‌شود.`;
+            }
+        }
         state.editedName = found._editedName;
         // FEATURE: نمایش تکی به‌درخواست کاربر
         if (args && args.show_to_user === true) found._showToUser = true;
@@ -3028,6 +3182,7 @@ async function executeToolCall(name, args, ctx) {
             valid: true,
             file: state.name,
             editedName: found._editedName,
+            ...(nameNote ? { nameNote } : {}),
             note: 'تغییر با موفقیت اعمال و بررسی ساختاری شد (فایل کامل با این تغییر معتبر است). اگر بخش دیگری هم نیاز به تغییر دارد، apply_edit بعدی را صدا بزن. اگر این آخرین تغییر بود، می‌توانی مستقیماً پاسخ نهایی را بدهی - نیازی به صدا زدن verify_file جداگانه بعد از یک apply_edit موفق نیست، چون این نتیجه (valid:true) از قبل معادل آن است.'
         };
     }
@@ -3101,11 +3256,15 @@ async function executeToolCall(name, args, ctx) {
         }
 
         // FIX: اسم فایل تازه‌ساخته‌شده نباید _edited بگیرد
+        // FEATURE: ولی اگر این نام قبلاً در گفتگو استفاده شده (آرشیو)، «(1)»، «(2)»...
+        // کنارش می‌آید. کلید داخلی (name) همان نامی است که مدل داد تا apply_edit
+        // بعدی روی همان نام کار کند؛ فقط نام تحویلی (_editedName) یکتا می‌شود.
+        const deliveredName = makeUniqueFileName(cleanName, collectUsedFileNames(ctx));
         const newFile = {
             name: cleanName,
             content,
             _patched: true,
-            _editedName: cleanName,
+            _editedName: deliveredName,
             _isNewFile: true, // برای تفکیک در خلاصه‌ی نهایی/لاگ از فایل ویرایش‌شده
             _showToUser: args && args.show_to_user === true // نگاه کن به توضیح apply_edit
         };
@@ -3115,7 +3274,7 @@ async function executeToolCall(name, args, ctx) {
         if (ctx && ctx.editStates) {
             const state = createFileEditState(newFile);
             state.verified = true;
-            state.editedName = cleanName;
+            state.editedName = deliveredName;
             ctx.editStates.set(cleanName, state);
         }
 
@@ -3125,7 +3284,8 @@ async function executeToolCall(name, args, ctx) {
             success: true,
             valid: true,
             file: cleanName,
-            editedName: cleanName,
+            editedName: deliveredName,
+            ...(deliveredName !== cleanName ? { nameNote: `نام «${cleanName}» قبلاً در این گفتگو استفاده شده بود، پس فایل با نام «${deliveredName}» تحویل می‌شود. برای apply_edit بعدی همچنان از «${cleanName}» استفاده کن، ولی در پاسخ نهایی به کاربر نام «${deliveredName}» را بگو.` } : {}),
             note: 'فایل جدید ساخته و اعتبارسنجی شد. اگر پروژه به فایل‌های دیگری هم نیاز دارد، write_new_file را دوباره برای هر کدام جداگانه صدا بزن. وقتی همه‌ی فایل‌های لازم ساخته شدند، می‌توانی پاسخ نهایی را بدهی.'
         };
     }
@@ -3265,7 +3425,7 @@ async function executeToolCall(name, args, ctx) {
 // we just no longer throw away real token-by-token streaming to get it.
 // Every tool call along the way is still narrated via onStep(label) before
 // it runs, same as before.
-async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, contents, tavilyKeys, archivedFiles, textFiles, onStep, onChunk, signal, disableTools, hasVideoAttachment, searchCache, searchState, searchIntent, fileEditIntent, scatteredPatternIntent, sharedRequestState, thinkLevel, googleAccessToken, googleServices }) {
+async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, contents, tavilyKeys, archivedFiles, usedFileNames, textFiles, onStep, onChunk, signal, disableTools, hasVideoAttachment, searchCache, searchState, searchIntent, fileEditIntent, scatteredPatternIntent, sharedRequestState, thinkLevel, googleAccessToken, googleServices }) {
     // FIX: تشخیص فایل تازه‌ی ضمیمه‌شده در برابر فایل promote-شده از آرشیو
     const originalFreshFileNames = new Set((Array.isArray(textFiles) ? textFiles : []).map(f => f && f.name).filter(Boolean));
     // FIX: فایل‌های ۵۰۰۰+ خطی
@@ -3360,8 +3520,6 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
                 return { file: state.name, totalLines: state.content.split(/\r?\n/).length, content: state.content };
             });
             // FIX: کوتای ورودی روی فایل‌های بزرگ
-            const LARGE_FILE_LINE_THRESHOLD = 400;
-            const OUTLINE_PREVIEW_LINES = 60;
             const largeFileDumps = [];
             const normalFileDumps = [];
             fileDumps.forEach(fd => {
@@ -4234,15 +4392,7 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
             }
             // FEATURE: Continue button, MAX_TOKENS case
             const partialFilesOnCutoff = finishReason === 'MAX_TOKENS'
-                ? capShowToUserFlag((Array.isArray(textFiles) ? textFiles : [])
-                    .filter(f => f && f._patched)
-                    .map(f => ({
-                        name: f.name,
-                        editedName: f._editedName || f.name,
-                        content: f.content || '',
-                        _isNewFile: f._isNewFile === true,
-                        _showToUser: f._showToUser === true
-                    })))
+                ? collectPartialEditedFiles(textFiles)
                 : [];
             // FIX: verified edit never reached the client
             const editedFiles = capShowToUserFlag((Array.isArray(textFiles) ? textFiles : [])
@@ -4554,7 +4704,7 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
                 ? (isGoogleServiceAllowed(call.name, googleServices)
                     ? await executeGoogleTool(call.name, call.args, googleAccessToken)
                     : { error: 'این سرویس گوگل در بخش «کانکتورها» خاموش است. از کاربر بخواه آن را روشن کند.' })
-                : await executeToolCall(call.name, call.args, { tavilyKeys, archivedFiles, textFiles, searchCache, editStates, rejectedWriteBlocksByFile, originalFreshFileNames, userImages });
+                : await executeToolCall(call.name, call.args, { tavilyKeys, archivedFiles, usedFileNames, textFiles, searchCache, editStates, rejectedWriteBlocksByFile, originalFreshFileNames, userImages });
             const toolCallDurationMs = Date.now() - toolCallStartedAt;
 
             if (call.name === 'web_search') scopedSearchState.result = result;
@@ -4828,6 +4978,8 @@ async function handler(req, res) {
             // FEATURE: persistent file memory
             archivedFileNames: rawArchivedFileNames,
             archivedFiles: rawArchivedFiles,
+            // FEATURE: نام‌گذاری یکتا - همه‌ی نام‌های آرشیو این گفتگو
+            usedFileNames: rawUsedFileNames,
             // FEATURE: ویجت ساعت/آب‌وهوا
             userLocation: rawUserLocation,
             // FEATURE: پاسخی دریافت نشد بعد از throttle شدن تب پس‌زمینه
@@ -4849,6 +5001,9 @@ async function handler(req, res) {
             : null;
 
         const archivedFileNames = Array.isArray(rawArchivedFileNames) ? rawArchivedFileNames.filter(n => typeof n === 'string') : [];
+        const usedFileNames = Array.isArray(rawUsedFileNames)
+            ? rawUsedFileNames.filter(n => typeof n === 'string' && n.length > 0 && n.length < 300).slice(0, 500)
+            : [];
         const archivedFiles = Array.isArray(rawArchivedFiles)
             ? rawArchivedFiles.filter(f => f && typeof f.name === 'string' && typeof f.content === 'string')
             : [];
@@ -5566,6 +5721,7 @@ ${userImageBullets}
 ${archivedFileNames.map(n => `- ${n}`).join('\n')}
 
 فقط وقتی واقعاً به محتوای فایل نیاز داری یا کاربر به آن ارجاع می‌دهد، get_archived_file را با نام دقیق صدا بزن.
+اگر کاربر فقط می‌خواهد آخرین نسخه‌ی یک فایل را دوباره دریافت کند (بدون تغییر تازه)، present_file را با نام دقیق صدا بزن؛ نیازی به get_archived_file یا چاپ محتوا در متن نیست.
 اگر کاربر همین پیام فایل را مستقیم ضمیمه کرده (حتی پیام اول یا Retry)، همیشه همان نسخه فعلی را استفاده کن، حتی اگر فایل همنام در آرشیو باشد؛ در این حالت get_archived_file نزن.
 پیگیری مبهم بدون فایل جدید: اگر کاربر بعد از کار اخیر روی فایل و بدون ضمیمه جدید با عبارتی مثل «کار نمی‌کنه»/«doesn't work»، «هنوز درست نشد»/«still broken»، «باگ داره»/«has a bug»، «همون مشکل هست»/«same issue» یا مشابه ادامه داد:
 ۱) نگو فایل دریافت نشده و درخواست ارسال مجدد نکن.
@@ -5576,6 +5732,41 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
             systemText += `
 هیچ فایل ضمیمه یا آرشیوی در دسترس نیست. اگر کاربر پیگیری مبهمی مثل «کار نمی‌کنه» یا «باگ داره» داد، در یک پیام کوتاه هم درخواست ضمیمه‌کردن دوباره فایل و هم سؤال درباره دقیقاً چه چیزی خراب است را بپرس.
 `;
+        }
+
+        // FEATURE: Continue واقعی - دکمه‌ی «ادامه بده» (یا همان متن تایپ‌شده) فقط یک پیام
+        // ساده نیست: کار قبلی به‌خاطر خطا/محدودیت ناتمام مانده و ویرایش‌های موفقش در
+        // آرشیو ذخیره شده. این بلوک مدل را مجبور می‌کند اول آخرین نسخه‌ی ذخیره‌شده را
+        // بخواند و از همان‌جا ادامه دهد (نه از حافظه‌ی گفتگو یا نسخه‌ی اصلی).
+        {
+            const continueProbe = String((rawText != null ? rawText : text) || '')
+                .replace(/[\u200c\u200f\u200e]/g, '')
+                .trim()
+                .replace(/[.!؟?،,\s]+$/g, '')
+                .toLowerCase();
+            const isContinueRequest = ['ادامه بده', 'ادامه', 'continue', 'ادامه بده لطفا', 'ادامه بده لطفاً'].includes(continueProbe);
+            if (isContinueRequest) {
+                const recentNames = archivedFileNames.slice(0, 3);
+                systemText += `
+
+[کاربر «ادامه بده» را فرستاده - کار قبلی به‌خاطر خطا، محدودیت یا قطع شدن ناتمام مانده است]
+این یک درخواست روشن است، نه پیگیری مبهم (قانون «پیگیری مبهم» اینجا اعمال نمی‌شود): از کاربر چیزی نپرس و نگو فایل دریافت نشده.
+۱) اگر کار قبلی روی فایل بود${recentNames.length ? ` (جدیدترین فایل‌های آرشیو: ${recentNames.join('، ')})` : ''}، اول get_archived_file را برای فایل(های) مربوط به همان کار صدا بزن تا آخرین نسخه‌ی ذخیره‌شده را ببینی.
+۲) از همان آخرین نسخه ادامه بده: تغییراتی که قبلاً اعمال شده را تکرار نکن و فقط بقیه‌ی کار را با apply_edit انجام بده.
+۳) اگر دیدی همه‌ی کار قبلاً انجام شده، همین را بگو و آخرین نسخه را با present_file تحویل بده.
+۴) اگر کار قبلی فایل نبود، دقیقاً از همان نقطه‌ی پاسخ قبلی ادامه بده و چیزی را تکرار نکن.
+`;
+            }
+        }
+
+        // FEATURE: قوانین نام‌گذاری فایل‌های تحویلی
+        {
+            const allUsedNames = [...new Set([...archivedFileNames, ...usedFileNames])].slice(0, 60);
+            systemText += `
+قوانین نام فایل‌های تحویلی:
+- با هر ویرایش، سرور فایل را با یک نام جدید تحویل می‌دهد (مثلاً name.ext ← name_edited.ext ← name_edited2.ext) و نام تحویلی در فیلد editedName نتیجه‌ی ابزار می‌آید. در پاسخ نهایی همیشه نام تحویلی (editedName) را به کاربر بگو، نه نام اصلی.
+- اگر نام تحویلی قبلاً در این گفتگو استفاده شده باشد (یا کاربر بخواهد فایلی با نامی بسازد که قبلاً انتخاب شده)، سرور همان نام را با « (1)» کنارش تحویل می‌دهد و در تکرار بعدی « (2)»، « (3)» و... خودت نام را دستی تغییر نده؛ فقط nameNote نتیجه‌ی ابزار را به کاربر بگو.
+${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگو استفاده شده‌اند:\n' + allUsedNames.map(n => '- ' + n).join('\n') + '\n' : ''}`;
         }
 
         /*
@@ -5714,6 +5905,7 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
                         contents,
                         tavilyKeys,
                         archivedFiles,
+                        usedFileNames,
                         textFiles,
                         searchCache,
                         searchState,
@@ -6012,6 +6204,7 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
                             contents,
                             tavilyKeys,
                             archivedFiles,
+                            usedFileNames,
                             textFiles,
                             searchCache,
                             searchState,
@@ -6324,9 +6517,12 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
                 // lastError می‌شود، اما قبلاً اینجا صراحتاً استخراج نمی‌شد -
                 // یعنی هیچ‌وقت به کلاینت نمی‌رسید و فقط در لاگ سرور می‌ماند.
                 ...(lastError?.likelyChildSafetyBlock ? { likelyChildSafetyBlock: true } : {}),
-                ...(Array.isArray(lastError?.partialFiles) && lastError.partialFiles.length
-                    ? { partialFiles: lastError.partialFiles, canContinue: true }
-                    : {})
+                ...(() => {
+                    const pf = (Array.isArray(lastError?.partialFiles) && lastError.partialFiles.length)
+                        ? lastError.partialFiles
+                        : collectPartialEditedFiles(textFiles);
+                    return pf.length ? { partialFiles: pf, canContinue: true } : {};
+                })()
             };
 
             res.write(
@@ -6446,6 +6642,7 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
                         contents,
                         tavilyKeys,
                         archivedFiles,
+                        usedFileNames,
                         textFiles,
                         searchCache,
                         searchState,
@@ -6595,9 +6792,12 @@ ${archivedFileNames.map(n => `- ${n}`).join('\n')}
                 detail: detailTextNonStream,
                 ...(lastError?.diagnostics ? { diagnostics: lastError.diagnostics } : {}),
                 ...(lastError?.likelyChildSafetyBlock ? { likelyChildSafetyBlock: true } : {}),
-                ...(Array.isArray(lastError?.partialFiles) && lastError.partialFiles.length
-                    ? { partialFiles: lastError.partialFiles, canContinue: true }
-                    : {})
+                ...(() => {
+                    const pf = (Array.isArray(lastError?.partialFiles) && lastError.partialFiles.length)
+                        ? lastError.partialFiles
+                        : collectPartialEditedFiles(textFiles);
+                    return pf.length ? { partialFiles: pf, canContinue: true } : {};
+                })()
             }
         });
 
