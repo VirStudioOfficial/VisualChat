@@ -1,5 +1,6 @@
 // pages/api/chat.js
 
+const { runInBrowser } = require('../lib/browserRunner');
 const { GOOGLE_TOOL_DECLARATIONS, isGoogleTool, describeGoogleToolCall, executeGoogleTool, parseGoogleServices, filterGoogleToolDeclarations, isGoogleServiceAllowed, buildGoogleConnectorPrompt } = require('../lib/googleTools');
 
 /*
@@ -2566,6 +2567,56 @@ const GEMINI_TOOLS = [
                 }
             },
             {
+                // FEATURE: اجرای واقعی کد وب در مرورگر هدلس (برخلاف verify_file که فقط ساختار را چک می‌کند)
+                name: 'run_in_browser',
+                description:
+                    'کد وب (HTML/JS/CSS) را واقعاً در یک مرورگر هدلس اجرا می‌کند و خطاهای زمان اجرا ' +
+                    '(exception، console.error، فایل/اسکریپت گمشده، صفحه‌ی خالی) را برمی‌گرداند. ' +
+                    'verify_file فقط ساختار را چک می‌کند و کد را اجرا نمی‌کند؛ این ابزار اجرای واقعی است. ' +
+                    'دو حالت: ۱) بدون files: فایل‌های فعلی همین درخواست (با آخرین ویرایش‌ها) اجرا می‌شوند. ' +
+                    '۲) با files: کدی که هنوز فایل نشده و می‌خواهی در پاسخ بدهی را مستقیم اجرا می‌کند ' +
+                    '(مثلاً [{name:"index.html", content:"..."}]؛ فایل‌های وابسته مثل script.js هم در همان آرایه بیایند). ' +
+                    'اگر errors خالی نبود، کد را اصلاح کن و دوباره اجرا کن. فقط وقتی passed:true برگشت می‌توانی بگویی ' +
+                    '«تست کردم و بدون خطا اجرا شد». برای کد غیر وب (Kotlin/Python/Node/Rust/...) صدا نزن. ' +
+                    'تصویر/صدای باینری در محیط تست نیست و خطا حساب نمی‌شود؛ اینترنت فقط برای CDNهای معروف باز است.',
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        files: {
+                            type: 'array',
+                            description: 'اختیاری. فایل‌های کدی که می‌خواهی مستقیم اجرا شوند (به جای فایل‌های همین درخواست).',
+                            items: {
+                                type: 'object',
+                                properties: {
+                                    name: { type: 'string', description: 'نام/مسیر فایل، مثل index.html یا js/game.js' },
+                                    content: { type: 'string', description: 'محتوای کامل فایل.' }
+                                },
+                                required: ['name', 'content']
+                            }
+                        },
+                        entry: { type: 'string', description: 'اختیاری. فایل HTML ورودی؛ پیش‌فرض index.html یا تنها فایل HTML.' },
+                        wait_ms: { type: 'integer', description: 'اختیاری. چند میلی‌ثانیه بعد از بارگذاری صبر کند (پیش‌فرض ۲۵۰۰، سقف ۸۰۰۰).' },
+                        steps: {
+                            type: 'array',
+                            description: 'اختیاری. حداکثر ۱۰ تعامل برای امتحان کردن برنامه بعد از بارگذاری (کلیک روی دکمه‌ی شروع، فشردن کلید و ...).',
+                            items: {
+                                type: 'object',
+                                properties: {
+                                    action: { type: 'string', enum: ['click', 'press', 'type', 'wait'], description: 'نوع تعامل.' },
+                                    selector: { type: 'string', description: 'CSS selector برای click/type.' },
+                                    x: { type: 'number', description: 'مختصات x برای click بدون selector.' },
+                                    y: { type: 'number', description: 'مختصات y برای click بدون selector.' },
+                                    key: { type: 'string', description: 'برای press؛ مثل Space، Enter، KeyW، ArrowLeft.' },
+                                    text: { type: 'string', description: 'متن برای type.' },
+                                    ms: { type: 'integer', description: 'مدت (میلی‌ثانیه) برای wait یا نگه‌داشتن کلید.' }
+                                },
+                                required: ['action']
+                            }
+                        }
+                    }
+                }
+            },
+            {
                 // FEATURE: ساخت پروژه‌ی چندفایلی از صفر
                 name: 'write_new_file',
                 description:
@@ -2681,6 +2732,9 @@ function describeToolCall(name, args) {
     }
     if (name === 'verify_file') {
         return `در حال بررسی نهایی فایل «${(args && args.file) || ''}»...`;
+    }
+    if (name === 'run_in_browser') {
+        return 'دارم کد رو توی مرورگر اجرا می‌کنم تا مطمئن شم بدون خطا کار می‌کنه...';
     }
     if (name === 'write_new_file') {
         return `در حال ساختن فایل «${(args && args.name) || ''}»...`;
@@ -2825,7 +2879,115 @@ function collectPartialEditedFiles(textFiles) {
 const LARGE_FILE_LINE_THRESHOLD = 400;
 const OUTLINE_PREVIEW_LINES = 60;
 
+// FEATURE: اجرای واقعی کد وب در مرورگر هدلس (run_in_browser)
+// وضعیت اجرا برای هر درخواست (با کلید یک آبجکت مشترکِ همان درخواست) نگه داشته می‌شود.
+const MAX_BROWSER_RUNS_PER_REQUEST = 4;
+const browserRunStates = new WeakMap();
+function getBrowserRunState(key) {
+    let st = browserRunStates.get(key);
+    if (!st) {
+        st = { runs: 0, lastSig: null, unavailable: false };
+        browserRunStates.set(key, st);
+    }
+    return st;
+}
+
+// آخرین محتوای هر فایل (با ویرایش‌های اعمال‌شده) برای اجرا
+function collectProjectFilesForBrowser(textFiles, editStates) {
+    const out = [];
+    for (const f of (Array.isArray(textFiles) ? textFiles : [])) {
+        if (!f || typeof f.name !== 'string') continue;
+        const st = editStates && editStates.get(f.name);
+        const content = (st && typeof st.content === 'string') ? st.content : String(f.content == null ? '' : f.content);
+        out.push({ name: f.name, content });
+    }
+    return out;
+}
+
+function browserProjectSignature(files) {
+    const h = require('crypto').createHash('md5');
+    for (const f of files) { h.update(f.name); h.update('\u0000'); h.update(f.content); h.update('\u0001'); }
+    return h.digest('hex');
+}
+
+// گیت اجباری: فقط وقتی پروژه‌ی وب است و فایل وب (html/js/css) در همین درخواست ساخته یا ویرایش شده
+function shouldForceBrowserRun(textFiles, editStates) {
+    if (!Array.isArray(textFiles) || textFiles.length === 0) return false;
+    const files = collectProjectFilesForBrowser(textFiles, editStates);
+    if (!files.some(f => /\.html?$/i.test(f.name))) return false;
+    return textFiles.some(f => {
+        if (!f || !/\.(html?|m?js|css)$/i.test(f.name || '')) return false;
+        const st = editStates && editStates.get(f.name);
+        return !!f._isNewFile || (!!st && st.editCount > 0);
+    });
+}
+
+async function executeRunInBrowser(args, ctx) {
+    const key = (ctx && (ctx.editStates || ctx.textFiles || ctx.searchCache)) || null;
+    const brs = key ? getBrowserRunState(key) : { runs: 0, lastSig: null, unavailable: false };
+
+    if (brs.unavailable) {
+        return {
+            error: 'اجرای مرورگر در این درخواست در دسترس نیست (قبلاً راه‌اندازی نشد). در پاسخ نهایی همین جمله را بگو: «تست توی محیطم کار نکرد و کد اجرا نشد.» و ادعای تست‌شدن نکن.',
+            unavailable: true
+        };
+    }
+    if (brs.runs >= MAX_BROWSER_RUNS_PER_REQUEST) {
+        return {
+            error: `سقف ${MAX_BROWSER_RUNS_PER_REQUEST} بار اجرا در یک درخواست پر شده. اگر هنوز خطا داری، صادقانه بگو که کد کاملاً بدون خطا اجرا نشد و مشکل باقی‌مانده را توضیح بده.`
+        };
+    }
+
+    const inline = (Array.isArray(args && args.files) ? args.files : [])
+        .filter(f => f && typeof f.name === 'string' && f.name.trim() && typeof f.content === 'string');
+    const textFiles = ctx && ctx.textFiles;
+    const editStates = ctx && ctx.editStates;
+    const projectFiles = collectProjectFilesForBrowser(textFiles, editStates);
+    const files = inline.length > 0 ? inline : projectFiles;
+    if (files.length === 0) {
+        return { error: 'فایلی برای اجرا نیست. یا کد را در پارامتر files بده، یا اول فایل را با write_new_file بساز.' };
+    }
+
+    brs.runs++;
+    const startedAt = Date.now();
+    let result;
+    try {
+        result = await runInBrowser({
+            files,
+            entry: args && args.entry ? String(args.entry) : undefined,
+            waitMs: args && args.wait_ms,
+            steps: args && args.steps
+        });
+    } catch (e) {
+        result = { unavailable: true, error: `اجرای مرورگر شکست خورد: ${String((e && e.message) || e).slice(0, 300)}. در پاسخ نهایی همین جمله را بگو: «تست توی محیطم کار نکرد و کد اجرا نشد.» و ادعای تست‌شدن نکن.` };
+    }
+
+    // امضای فایل‌های پروژه (نه حالت inline) برای گیت: اگر تغییری نکند، دوباره اجباری اجرا نمی‌شود
+    brs.lastSig = browserProjectSignature(projectFiles);
+    if (result && result.unavailable) brs.unavailable = true;
+
+    log.info('agent.tool.run_in_browser', {
+        mode: inline.length > 0 ? 'inline' : 'project',
+        files: files.length,
+        passed: !!(result && result.passed),
+        errorCount: result && Array.isArray(result.errors) ? result.errors.length : null,
+        unavailable: !!(result && result.unavailable),
+        runNo: brs.runs,
+        ms: Date.now() - startedAt
+    });
+
+    if (result && result.success) {
+        result.note = result.passed
+            ? 'کد بدون خطای زمان اجرا بارگذاری شد. این فقط یعنی خطایی دیده نشد؛ درستی منطق/ظاهر تضمین نمی‌شود، پس بگو «تست کردم و بدون خطا اجرا شد» و ادعای «کاملاً کار می‌کند» نکن.'
+            : 'خطاهای بالا را درست کن (با apply_edit، یا در حالت files با نسخه‌ی اصلاح‌شده‌ی کد) و دوباره run_in_browser را صدا بزن. تا passed:true نشده ادعای سالم‌بودن نکن.';
+    }
+    return result;
+}
+
 async function executeToolCall(name, args, ctx) {
+    if (name === 'run_in_browser') {
+        return await executeRunInBrowser(args, ctx);
+    }
     if (name === 'present_file') {
         const reqName = String((args && args.name) || '').trim();
         if (!reqName) return { success: false, error: 'نام فایل را مشخص کن.' };
@@ -3559,7 +3721,8 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
                     '۲. هر apply_edit موفق خودش نتیجه‌ی اعتبارسنجی فایل کامل را در فیلد valid برمی‌گرداند. اگر آخرین تغییر لازم را زدی و valid:true گرفتی، مستقیم می‌توانی پاسخ نهایی را بدهی - نیازی به verify_file جداگانه نیست مگر بخواهی بدون تغییر جدید یک بار دیگر وضعیت فعلی را چک کنی.\n' +
                     '۳. اگر apply_edit به دلیل «پیدا نشدن» یا «ابهام» رد شد، از context هایی که در پاسخ خطا برمی‌گردد استفاده کن تا search را دقیق‌تر و یکتا کنی، سپس دوباره صدا بزن.\n' +
                     '۴. اگر فایل خیلی بزرگ است و برای نوشتن search دقیق نیاز به دیدن دوباره‌ی یک بخش خاص داری (نه محتوای بالا که ممکن است کوتاه‌شده باشد)، از read_file_section استفاده کن.\n' +
-                    '۵. بعد از هر apply_edit موفق، محتوای فایل عوض شده - برای ویرایش بعدی روی همان فایل، search را از متن جدید (نه متن اولیه‌ی بالا) انتخاب کن، مگر بخش موردنظر دست‌نخورده مانده باشد.\n';
+                    '۵. بعد از هر apply_edit موفق، محتوای فایل عوض شده - برای ویرایش بعدی روی همان فایل، search را از متن جدید (نه متن اولیه‌ی بالا) انتخاب کن، مگر بخش موردنظر دست‌نخورده مانده باشد.\n' +
+                    '۶. اگر پروژه وب است (html/js/css)، بعد از آخرین تغییر run_in_browser را بدون files صدا بزن تا فایل‌های فعلی واقعاً در مرورگر اجرا شوند. اگر errors داشت با apply_edit درست کن و دوباره اجرا کن. فقط با passed:true بگو «تست کردم و بدون خطا اجرا شد»؛ اگر مرورگر کار نکرد دقیقاً بگو «تست توی محیطم کار نکرد و کد اجرا نشد»؛ اگر خطا ماند بگو «تست کردم ولی این خطا هنوز مونده» و خطا را توضیح بده. هیچ‌وقت بدون اجرای واقعی نگو تست کردی.\n';
             }
             log.info('file.edit_state.mapped', {
                 files: fileDumps.length,
@@ -4275,6 +4438,25 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
                 functionCalls.push({ name: 'verify_file', args: { file: unverified.name } });
                 // FIX: duplicated-looking paragraphs
                 pendingEditClosingText = '';
+            }
+        }
+
+        // ENFORCEMENT (اجرای واقعی قبل از تحویل): اگر در همین درخواست فایل وب
+        // (html/js/css) ساخته یا ویرایش شده و از آخرین اجرا تغییر کرده، مدل اجازه ندارد
+        // بدون اجرای واقعی در مرورگر پاسخ نهایی بدهد؛ یک راند واقعی run_in_browser
+        // تزریق می‌کنیم (همان الگوی verify gate). از سقف اجرا بیشتر نمی‌شود و اگر
+        // مرورگر در دسترس نباشد یا زمان درخواست رو به پایان باشد، رد می‌شود.
+        if (functionCalls.length === 0 && Array.isArray(textFiles) && textFiles.length > 0) {
+            const brs = getBrowserRunState(editStates || textFiles);
+            const timeLeftOk = (Date.now() - requestT0) < (SOFT_DEADLINE_MS - 60000);
+            if (!brs.unavailable && brs.runs < MAX_BROWSER_RUNS_PER_REQUEST && timeLeftOk &&
+                shouldForceBrowserRun(textFiles, editStates)) {
+                const sig = browserProjectSignature(collectProjectFilesForBrowser(textFiles, editStates));
+                if (sig !== brs.lastSig) {
+                    log.info('agent.browser_run_gate.forced', { round, runs: brs.runs });
+                    functionCalls.push({ name: 'run_in_browser', args: {} });
+                    pendingEditClosingText = '';
+                }
             }
         }
 
@@ -5689,6 +5871,7 @@ ${userMemoryContext.trim()}
 - بج اسم خاص معمولی: {{entity:نام}} فقط اسم کوتاه؛ برای قابلیت اپ از {{feature:کلید:برچسب}} استفاده کن. تنها کلید معتبر voice است، مثل {{feature:voice:Virtual Voice}}.
 - ریاضی: درون‌خطی با $...$ و مستقل/بزرگ با $$...$$؛ $ شروع/پایان را escape نکن، همیشه $ ساده باشد (غلط: \\sin(x)\\,dx\\$؛ درست: \\sin(x)\\,dx$).
 - بلوک کد: اگر کد یک فایل مشخص است (ساخته‌شده یا تغییرکرده)، اسم فایل را در خط اول بلوک بنویس، مثل \`\`\`kotlin:CodeCard.kt یا \`\`\`html:index.html. اسم را خودت بر اساس کار کد یا تغییر انتخاب کن: انگلیسی، کوتاه، بدون فاصله، با پسوند درست (مثل MessageFormatter.kt یا login-form.html). هر کدی که فایل کامل است یا احتمالاً بیشتر از ۳۰ خط می‌شود حتماً از همان خط اول اسم فایل بده تا از ابتدای استریم به‌شکل کارت فایل نشان داده شود؛ برای تکه‌کد کوتاه و توضیحی که فایل مستقل نیست اسم نگذار؛ فقط زبان (\`\`\`kotlin). این قاعده برای svg-png/preview-svg و بلوک‌های ویجت نیست. وقتی کاربر فایل ضمیمه کرده یا فایل آرشیوشده را می‌خواهد تغییر بدهد، این قاعده کاملاً کنار می‌رود: تغییر فقط با apply_edit/verify_file انجام می‌شود و هیچ کدی در بلوک کد نشان داده نمی‌شود.
+- اجرای واقعی کد وب: وقتی کاربر یک برنامه/بازی/صفحه‌ی کامل و قابل‌اجرای وب (HTML/JS/CSS) می‌خواهد و قرار است کد کامل را در پاسخ بدهی، قبل از نوشتن پاسخ نهایی همان کد را با run_in_browser (پارامتر files) اجرا کن. اگر errors داشت، کد را اصلاح و دوباره اجرا کن. فقط با passed:true بگو «تست کردم و بدون خطا اجرا شد»؛ اگر ابزار کار نکرد دقیقاً بگو «تست توی محیطم کار نکرد و کد اجرا نشد»؛ اگر خطا ماند بگو «تست کردم ولی این خطا هنوز مونده». هیچ‌وقت بدون اجرای واقعی نگو تست کردی. کد نهایی دقیقاً همان کدِ اجراشده باشد. برای تکه‌کدهای کوتاه توضیحی و کد غیر وب لازم نیست.
 `;
 
         systemText += `
@@ -5840,6 +6023,7 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
 - موفقیت را فقط وقتی ادعا کن که apply_edit واقعاً اجرا شده و success:true گرفته و سپس verify_file با valid:true موفق شده باشد؛ در غیر این صورت ادعای موفقیت نکن.
 - تغییر کد را در بلوک کد جدا مثل \`\`\`html...\`\`\` یا \`\`\`css...\`\`\` در پاسخ نشان نده؛ UI آن را فایل جدید و جدا می‌بیند. توضیح فقط متن عادی؛ تغییر واقعی فقط apply_edit + verify_file.
 - اگر apply_edit یا verify_file بعد از تلاش مجدد هم شکست خورد، صادقانه بگو و به‌جای ویرایش متنی، وانمود نکن که فایل تغییر کرده.
+- اگر پروژه وب است (html/js/css)، بعد از آخرین تغییر و verify_file، run_in_browser را بدون files صدا بزن؛ errors را با apply_edit اصلاح کن و دوباره اجرا کن؛ فقط با passed:true بگو «تست کردم و بدون خطا اجرا شد». اگر ابزار کار نکرد بگو «تست توی محیطم کار نکرد و کد اجرا نشد».
 `;
             } else {
                 systemText += `
