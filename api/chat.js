@@ -3036,7 +3036,7 @@ async function executeRunInBrowser(args, ctx) {
         unavailable: !!(result && result.unavailable),
         error: (result && result.error) ? String(result.error).slice(0, 400) : undefined,
         errors: result && Array.isArray(result.errors)
-            ? result.errors.slice(0, 12).map(e => {
+            ? result.errors.slice(0, 20).map(e => {
                 if (e && typeof e === 'object') {
                     const msg = e.message || e.text || e.error || e.msg || JSON.stringify(e);
                     return { kind: e.kind || e.type || null, msg: String(msg).slice(0, 120) };
@@ -3659,7 +3659,7 @@ async function executeToolCall(name, args, ctx) {
 // we just no longer throw away real token-by-token streaming to get it.
 // Every tool call along the way is still narrated via onStep(label) before
 // it runs, same as before.
-async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, contents, tavilyKeys, archivedFiles, usedFileNames, textFiles, onStep, onChunk, signal, disableTools, hasVideoAttachment, searchCache, searchState, searchIntent, fileEditIntent, scatteredPatternIntent, sharedRequestState, thinkLevel, googleAccessToken, googleServices }) {
+async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, contents, tavilyKeys, archivedFiles, usedFileNames, textFiles, onStep, onChunk, signal, disableTools, hasVideoAttachment, searchCache, searchState, searchIntent, fileEditIntent, scatteredPatternIntent, sharedRequestState, thinkLevel, googleAccessToken, googleServices, resumeInPlace }) {
     // FIX: تشخیص فایل تازه‌ی ضمیمه‌شده در برابر فایل promote-شده از آرشیو
     const originalFreshFileNames = new Set((Array.isArray(textFiles) ? textFiles : []).map(f => f && f.name).filter(Boolean));
     // FIX: فایل‌های ۵۰۰۰+ خطی
@@ -3706,11 +3706,21 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
     // نه از صفر.
     // ریجنریت/ادامه: یادداشت‌های «تست کردم/تست کار نکرد» پاسخ‌های قبلیِ خودِ سیستم را از تاریخچه حذف کن
     // تا مدل آن‌ها را بدون اجرای واقعی کپی نکند.
-    let workingContents = Array.isArray(contents) ? contents.map(c => (c && c.role === 'model' && Array.isArray(c.parts))
+    const sanitizedContents = Array.isArray(contents) ? contents.map(c => (c && c.role === 'model' && Array.isArray(c.parts))
         ? { ...c, parts: c.parts.map(p => (p && typeof p.text === 'string')
             ? { ...p, text: p.text.replace(/\n*(?:✅ تست کردم و بدون خطا اجرا شد\.|⚠️ تست توی محیطم کار نکرد و کد اجرا نشد\.)/g, '') }
             : p) }
         : c) : contents;
+    // FIX (دوباره‌کاری بعد از 429/خطا وسط راندها): .map بالا آرایه‌ی جدید می‌سازد، پس
+    // push های راندهای بعدی هیچ‌وقت به `contents` caller نمی‌رسید و retry از راند ۱ شروع
+    // می‌شد. وقتی caller اجازه بدهد (resumeInPlace: فقط مسیرهای ترتیبی، نه دو واریانت
+    // موازیِ dual)، عناصر را در همان آرایه جایگزین می‌کنیم تا همه‌ی pushها روی آرایه‌ی
+    // caller بنشینند و attempt بعدی (کلید/مدل دیگر) از همان راند ادامه دهد.
+    let workingContents = sanitizedContents;
+    if (resumeInPlace && Array.isArray(contents) && Array.isArray(sanitizedContents)) {
+        for (let i = 0; i < sanitizedContents.length; i++) contents[i] = sanitizedContents[i];
+        workingContents = contents;
+    }
     // If the outer handler is retrying Gemini after a search already happened,
     // keep the first search result available to the replacement model without
     // exposing web_search (or any other tool) again. This preserves key/model
@@ -6680,6 +6690,7 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
                         })();
 
                         const agentResult = await runAgentLoop({
+                            resumeInPlace: true,
  googleAccessToken,
  googleServices,
                             currentModel,
@@ -7120,6 +7131,7 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
                     // intermediate steps, since there's no open connection
                     // to push them over.
                     const agentResult = await runAgentLoop({
+                            resumeInPlace: true,
  googleAccessToken,
  googleServices,
                         currentModel,
