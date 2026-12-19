@@ -2,6 +2,7 @@
 
 const { runInBrowser } = require('../lib/browserRunner');
 const { GOOGLE_TOOL_DECLARATIONS, isGoogleTool, describeGoogleToolCall, executeGoogleTool, parseGoogleServices, filterGoogleToolDeclarations, isGoogleServiceAllowed, buildGoogleConnectorPrompt } = require('../lib/googleTools');
+const { THREE_TOOL_DECLARATIONS, isThreeTool, describeThreeToolCall, executeThreeTool, buildThreeModelsPrompt } = require('../lib/threeModelTools');
 
 /*
 |--------------------------------------------------------------------------
@@ -2709,6 +2710,7 @@ function collectToolSources(state, toolResult) {
 // "reason" text (only web_search asks for one).
 function describeToolCall(name, args) {
     if (isGoogleTool(name)) return describeGoogleToolCall(name, args);
+    if (isThreeTool(name)) return describeThreeToolCall(name, args);
     if (name === 'web_search') {
         return (args && args.reason) || `دارم درباره‌ی «${(args && args.query) || ''}» توی وب سرچ می‌کنم...`;
     }
@@ -3993,9 +3995,13 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
                             if (editToolsAvailableNow) editToolsEverAvailable = true;
                             const baseTools = stripLensTool(editToolsAvailableNow ? GEMINI_TOOLS_NO_SEARCH : GEMINI_TOOLS);
                             return {
-                                tools: googleAccessToken
-                                    ? [{ function_declarations: [...baseTools[0].function_declarations, ...filterGoogleToolDeclarations(googleServices)] }]
-                                    : baseTools
+                                tools: [{
+                                    function_declarations: [
+                                        ...baseTools[0].function_declarations,
+                                        ...THREE_TOOL_DECLARATIONS,
+                                        ...(googleAccessToken ? filterGoogleToolDeclarations(googleServices) : [])
+                                    ]
+                                }]
                             };
                         })())
                     }),
@@ -5084,7 +5090,9 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
             }
 
             const toolCallStartedAt = Date.now();
-            const result = isGoogleTool(call.name)
+            const result = isThreeTool(call.name)
+                ? await executeThreeTool(call.name, call.args)
+                : isGoogleTool(call.name)
                 ? (isGoogleServiceAllowed(call.name, googleServices)
                     ? await executeGoogleTool(call.name, call.args, googleAccessToken)
                     : { error: 'این سرویس گوگل در بخش «کانکتورها» خاموش است. از کاربر بخواه آن را روشن کند.' })
@@ -6078,6 +6086,7 @@ ${userMemoryContext.trim()}
 - جست‌وجوی وب فقط برای اطلاعات به‌روز/زنده مثل قیمت، اخبار و رویدادها؛ نه مفاهیم ثابت. یک‌بار کافی است؛ فقط برای نتیجه ناقص یا سؤال چندبخشی جدا دوباره.
 - هنگام تصمیم به هر ابزار، مخصوصاً جست‌وجوی وب، Function Call باید اولین خروجی باشد؛ مقدمه متنی قبلش نده. بعد از نتیجه پاسخ را عادی و streaming بده.
 - ask_user فقط برای تغییرات اساسی/غیرقابل‌برگشت مثل بازنویسی کامل فایل یا حذف بخش بزرگ کد؛ کار روشن را مستقیم انجام بده.
+${buildThreeModelsPrompt()}
 ${googleConnectorPrompt.tools}
 `;
 
