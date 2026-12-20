@@ -4659,6 +4659,7 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
             const brsI = getBrowserRunState(editStates || textFiles);
             let inlineNote = '';
             let discardHeld = false;
+            let gateFailedHeld = false;
             if (functionCalls.length === 0) {
                 const stopOk = !finishReason || finishReason === 'STOP';
                 const timeLeftOkI = (Date.now() - requestT0) < (SOFT_DEADLINE_MS - 60000);
@@ -4682,6 +4683,7 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
                             brsI.inlineCache = { sig: sigI, result: resI };
                             functionCalls.push({ name: 'run_in_browser', args: { files: inlineFiles } });
                             discardHeld = true;
+                            gateFailedHeld = true;
                             pendingEditClosingText = '';
                         }
                     }
@@ -4691,6 +4693,12 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
                 discardHeld = true;
             }
             if (discardHeld) {
+                // اگر این حذف به‌خاطر شکست تست گیت بود، نسخه‌ی خراب را نگه می‌داریم تا اگر مدل در راند بعد
+                // کد را دوباره نیاورد، کاربر بدون فایل نماند (با هشدار صادقانه نمایش داده می‌شود).
+                if (gateFailedHeld) {
+                    const heldCode = inlineTickCarry + pendingInlineCodeText;
+                    if (heldCode && heldCode.includes('```')) sharedRequestState.discardedInlineCode = heldCode;
+                }
                 discardInlineHold();
             } else {
                 flushInlineHold();
@@ -4714,6 +4722,18 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
                 emitStreamText(fix);
                 textParts.push(fix);
             }
+        }
+
+        // SAFETY NET: کدِ ردشده‌ی تست بود و پاسخ نهایی مدل کد ندارد → همان کد را با هشدار نشان بده.
+        if (functionCalls.length === 0 && sharedRequestState.discardedInlineCode) {
+            const finalNow = textParts.join('');
+            if (finalNow.indexOf('```') === -1) {
+                const restored = '\n\n⚠️ آخرین نسخه‌ای که نوشتم در تست مرورگر خطا داشت و هنوز اصلاح نشده. برای اینکه چیزی از دست نرود، همان را اینجا می‌گذارم؛ تأییدشده نیست:\n\n' + sharedRequestState.discardedInlineCode;
+                log.warn('agent.discarded_inline_code.restored', { round, chars: sharedRequestState.discardedInlineCode.length });
+                emitStreamText(restored);
+                textParts.push(restored);
+            }
+            sharedRequestState.discardedInlineCode = null;
         }
 
         if (functionCalls.length === 0) {
