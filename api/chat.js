@@ -5206,6 +5206,7 @@ if (call.name === 'read_file_section' && result && !result.error) {
 if (call.name === 'run_in_browser' && result && typeof result.screenshot === 'string') {
     const { screenshot: _shot, ...restNoShot } = result;
     responseForModel = restNoShot;
+    log.info('agent.screenshot.captured', { bytesB64: _shot.length, sentSoFar: screenshotsSentToModel, willSend: process.env.SEND_SCREENSHOT_TO_MODEL !== '0' && screenshotsSentToModel < 3 });
     if (process.env.SEND_SCREENSHOT_TO_MODEL !== '0' && screenshotsSentToModel < 3) {
         screenshotsSentToModel++;
         responseForModel = {
@@ -5215,6 +5216,10 @@ if (call.name === 'run_in_browser' && result && typeof result.screenshot === 'st
         screenshotParts.push({ text: `[تصویر رندر نتیجه‌ی ${call.name}]` });
         screenshotParts.push({ inlineData: { mimeType: 'image/jpeg', data: _shot } });
     }
+}
+
+if (call.name === 'run_in_browser' && result && typeof result.screenshot !== 'string' && !result.unavailable && !result.error) {
+    log.warn('agent.screenshot.missing', { canvasCount: result.page && result.page.canvasCount, passed: !!result.passed });
 }
 
 responseParts.push({
