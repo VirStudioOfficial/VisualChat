@@ -1,6 +1,7 @@
 // pages/api/chat.js
 
 const { runInBrowser } = require('../lib/browserRunner');
+const { newLintErrors } = require('../lib/codeCheck');
 const { GOOGLE_TOOL_DECLARATIONS, isGoogleTool, describeGoogleToolCall, executeGoogleTool, parseGoogleServices, filterGoogleToolDeclarations, isGoogleServiceAllowed, buildGoogleConnectorPrompt } = require('../lib/googleTools');
 const { THREE_TOOL_DECLARATIONS, isThreeTool, describeThreeToolCall, executeThreeTool, buildThreeModelsPrompt } = require('../lib/threeModelTools');
 
@@ -3056,7 +3057,29 @@ async function executeRunInBrowser(args, ctx) {
     return result;
 }
 
+// بعد از هر ابزاری که فایلی را عوض کند، خطاهای تازه‌ی ESLint به نتیجه اضافه می‌شود
 async function executeToolCall(name, args, ctx) {
+    const snapshot = () => new Map([...((ctx && ctx.editStates) || [])].map(([k, st]) => [k, st.content]));
+    const before = snapshot();
+    const result = await runToolCall(name, args, ctx);
+    try {
+        const lintErrors = [];
+        for (const [file, content] of snapshot()) {
+            const prev = before.get(file) || '';
+            if (content === prev) continue;
+            for (const msg of newLintErrors(prev, content, file)) lintErrors.push(`${file} - ${msg}`);
+        }
+        if (lintErrors.length && result) {
+            result.lintErrors = lintErrors;
+            result.lintNote = 'این خطاها با تغییر تو اضافه شده‌اند. قبل از پاسخ نهایی اصلاحشان کن؛ اگر موردی عمدی است (مثلاً متغیر سراسریِ فایل دیگر) نادیده بگیر.';
+        }
+    } catch (e) {
+        log.warn('agent.tool.lint_failed', { error: String((e && e.message) || e).slice(0, 300) });
+    }
+    return result;
+}
+
+async function runToolCall(name, args, ctx) {
     if (name === 'run_in_browser') {
         return await executeRunInBrowser(args, ctx);
     }
