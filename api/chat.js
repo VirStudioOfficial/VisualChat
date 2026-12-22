@@ -1,7 +1,7 @@
 // pages/api/chat.js
 
 const { runInBrowser } = require('../lib/browserRunner');
-const { newLintErrors } = require('../lib/codeCheck');
+const { newLintErrors, changedFunctionRefs } = require('../lib/codeCheck');
 const { GOOGLE_TOOL_DECLARATIONS, isGoogleTool, describeGoogleToolCall, executeGoogleTool, parseGoogleServices, filterGoogleToolDeclarations, isGoogleServiceAllowed, buildGoogleConnectorPrompt } = require('../lib/googleTools');
 const { THREE_TOOL_DECLARATIONS, isThreeTool, describeThreeToolCall, executeThreeTool, buildThreeModelsPrompt } = require('../lib/threeModelTools');
 
@@ -3064,14 +3064,22 @@ async function executeToolCall(name, args, ctx) {
     const result = await runToolCall(name, args, ctx);
     try {
         const lintErrors = [];
+        const functionRefs = [];
+        const allFiles = new Map(((ctx && ctx.textFiles) || []).filter(f => f && typeof f.content === 'string').map(f => [f.name, f.content]));
+        for (const [k, v] of snapshot()) allFiles.set(k, v);
         for (const [file, content] of snapshot()) {
             const prev = before.get(file) || '';
             if (content === prev) continue;
             for (const msg of newLintErrors(prev, content, file)) lintErrors.push(`${file} - ${msg}`);
+            functionRefs.push(...changedFunctionRefs(prev, content, allFiles));
         }
         if (lintErrors.length && result) {
             result.lintErrors = lintErrors;
-            result.lintNote = 'این خطاها با تغییر تو اضافه شده‌اند. قبل از پاسخ نهایی اصلاحشان کن؛ اگر موردی عمدی است (مثلاً متغیر سراسریِ فایل دیگر) نادیده بگیر.';
+            result.lintNote = 'این خطاها با تغییر تو اضافه شده‌اند. قبل از پاسخ نهایی اصلاحشان کن؛ اگر موردی عمدی است (مثلاً متغیر سراسریِ فایل دیگر) نادیده بگیر. اگر کاربر خواسته آن را اصلاح نکنی یا فقط همان تغییر مشخص را خواسته، دست نزن و فقط در پاسخ نهایی کوتاه بگو چه مشکلی باقی می‌ماند.';
+        }
+        if (functionRefs.length && result) {
+            result.functionRefs = functionRefs;
+            result.refsNote = 'این توابع تغییر کردند. همه‌ی محل‌های استفاده را بررسی کن و اگر جایی با تعریف جدید سازگار نیست، اصلاحش کن. اگر کاربر خواسته آن را اصلاح نکنی یا فقط همان تغییر مشخص را خواسته، دست نزن و فقط در پاسخ نهایی کوتاه بگو چه مشکلی باقی می‌ماند.';
         }
     } catch (e) {
         log.warn('agent.tool.lint_failed', { error: String((e && e.message) || e).slice(0, 300) });
