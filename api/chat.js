@@ -2709,46 +2709,24 @@ function collectToolSources(state, toolResult) {
 // Human-readable Persian step labels the client shows while a tool runs.
 // Falls back to a generic label if the model didn't provide its own
 // "reason" text (only web_search asks for one).
-function describeToolCall(name, args) {
-    if (isGoogleTool(name)) return describeGoogleToolCall(name, args);
-    if (isThreeTool(name)) return describeThreeToolCall(name, args);
-    if (name === 'web_search') {
-        return (args && args.reason) || `دارم درباره‌ی «${(args && args.query) || ''}» توی وب سرچ می‌کنم...`;
-    }
-    if (name === 'read_url') {
-        return `در حال خواندن محتوای لینک...`;
-    }
-    if (name === 'reverse_image_search') {
-        return (args && args.reason) || 'دارم خودِ عکس رو توی وب جستجو می‌کنم...';
-    }
-    if (name === 'ask_user') {
-        return 'قبل از ادامه، یه سؤال دارم...';
-    }
-    if (name === 'find_in_file') {
-        return `دارم همه‌ی جاهایی که «${(args && args.query) || ''}» توی فایل تکرار شده رو پیدا می‌کنم...`;
-    }
-    if (name === 'read_file_section') {
-        return `در حال خواندن بخشی از فایل «${(args && args.file) || ''}»...`;
-    }
-    if (name === 'apply_edit') {
-        return `در حال اعمال تغییرات روی فایل «${(args && args.file) || ''}»...`;
-    }
-    if (name === 'verify_file') {
-        return `در حال بررسی نهایی فایل «${(args && args.file) || ''}»...`;
-    }
-    if (name === 'run_in_browser') {
-        return 'دارم کد رو توی مرورگر اجرا می‌کنم تا مطمئن شم بدون خطا کار می‌کنه...';
-    }
-    if (name === 'write_new_file') {
-        return `در حال ساختن فایل «${(args && args.name) || ''}»...`;
-    }
-    if (name === 'get_archived_file') {
-        return `دارم فایل «${(args && args.name) || ''}» رو از آرشیو این گفتگو می‌خونم...`;
-    }
-    if (name === 'present_file') {
-        return `دارم آخرین نسخه‌ی فایل «${(args && args.name) || ''}» رو برای تحویل آماده می‌کنم...`;
-    }
-    return 'در حال انجام یک مرحله...';
+function describeToolCall(name) {
+    if (isGoogleTool(name)) return describeGoogleToolCall(name);
+    const labels = {
+        web_search: 'جستجو در اینترنت',
+        read_url: 'خواندن لینک',
+        reverse_image_search: 'جستجوی تصویر',
+        ask_user: 'پرسیدن سؤال',
+        find_in_file: 'جستجو در فایل',
+        read_file_section: 'خواندن فایل',
+        apply_edit: 'نوشتن کد',
+        write_new_file: 'ساخت فایل',
+        verify_file: 'بررسی فایل',
+        run_in_browser: 'اجرای کد',
+        get_archived_file: 'خواندن فایل',
+        present_file: 'آماده‌سازی فایل'
+    };
+    if (labels[name]) return labels[name];
+    return isThreeTool(name) ? 'کار روی مدل سه‌بعدی' : 'در حال پردازش';
 }
 
 function getFileLanguageFromName(fileName) {
@@ -3797,7 +3775,7 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
 
     if (Array.isArray(textFiles) && textFiles.length > 0) {
         try {
-            if (onStep) onStep('در حال بررسی فایل...', fileEditIntent ? 'apply_edit' : 'read');
+            if (onStep) onStep('بررسی فایل', fileEditIntent ? 'apply_edit' : 'read');
             const fileDumps = textFiles.map((f) => {
                 const key = f.name || 'file';
                 let state = editStates.get(key);
@@ -4447,7 +4425,7 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
                     });
 
                     if (onStep) {
-                        try { onStep('استریم قطع شد؛ در حال ادامهٔ پاسخ...', 'stream_recovery'); } catch (_) {}
+                        try { onStep('ادامه‌ی پاسخ', 'stream_recovery'); } catch (_) {}
                     }
 
                     // FIX: an in-place recovery is a continuation of the SAME
@@ -4703,7 +4681,7 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
                         brsI.inlineGateRuns = (brsI.inlineGateRuns || 0) + 1;
                         log.info('agent.inline_browser_gate.forced', { round, files: inlineFiles.map(f => f.name), runs: brsI.runs });
                         if (onStep) {
-                            try { onStep('در حال اجرای کد در مرورگر', 'run_in_browser'); } catch (_) {}
+                            try { onStep('اجرای کد', 'run_in_browser'); } catch (_) {}
                         }
                         const resI = await executeRunInBrowser({ files: inlineFiles }, { textFiles, editStates, searchCache });
                         if (resI && resI.passed) {
@@ -6778,7 +6756,7 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
                                     seenTail = (seenTail + chunk).slice(-32);
                                     if (seenTail.includes('```file-edit')) {
                                         fileEditStepSent = true;
-                                        res.write(`data: ${JSON.stringify({ step: 'در حال اعمال تغییرات روی فایل...' })}\n\n`);
+                                        res.write(`data: ${JSON.stringify({ step: 'نوشتن کد' })}\n\n`);
                                         if (typeof res.flush === 'function') res.flush();
                                     }
                                 }
@@ -7033,7 +7011,7 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
                         // همان مدل با تک‌تک کلیدها هر بار ~۴ ثانیه هدر می‌داد. مستقیم
                         // برو سراغ مدل بعدیِ زنجیره (3.6 سپس lite).
                         if (classified.category === 'provider_unavailable' && !classified.keySpecific) {
-                            try { res.write(`data: ${JSON.stringify({ step: 'در حال تغییر به مدل سریع‌تر...' })}\n\n`); } catch (_) {}
+                            try { res.write(`data: ${JSON.stringify({ step: 'تغییر مدل' })}\n\n`); } catch (_) {}
                             continue outerLoop;
                         }
 
@@ -7049,7 +7027,7 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
                         // می‌رود، این فقط یک وضعیت میانی است نه شکست.
                         if (classified.category === 'quota_exhausted' || classified.category === 'rate_limit') {
                             try {
-                                res.write(`data: ${JSON.stringify({ step: 'کمی صبر کنید...' })}\n\n`);
+                                res.write(`data: ${JSON.stringify({ step: 'کمی صبر کنید' })}\n\n`);
                             } catch (_) {}
                         }
                     }
