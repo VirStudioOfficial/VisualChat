@@ -416,6 +416,23 @@ async function usageKvCommand(command, args = []) {
 | فقط چون در آن حالت هر دو درخواست معمولاً روی همان یک پروسه‌ی محلی
 | اجرا می‌شوند.
 */
+const UPLOAD_KV_PREFIX = 'virtual-bot:upload:v1';
+const MAX_UPLOAD_CHUNK_CHARS = 256 * 1024;
+const MAX_UPLOAD_CHUNKS = 24; // حدود ۶ مگابایت base64
+
+async function readUpload(uploadId) {
+    if (!/^[A-Za-z0-9-]{16,64}$/.test(uploadId)) return null;
+    try {
+        const total = Number(await usageKvCommand('GET', [`${UPLOAD_KV_PREFIX}:${uploadId}:n`]));
+        if (!(total > 0 && total <= MAX_UPLOAD_CHUNKS)) return null;
+        const parts = await Promise.all(Array.from({ length: total }, (_, i) =>
+            usageKvCommand('GET', [`${UPLOAD_KV_PREFIX}:${uploadId}:${i}`])));
+        return parts.every(p => typeof p === 'string') ? parts.join('') : null;
+    } catch (_) {
+        return null;
+    }
+}
+
 const PENDING_KV_PREFIX = 'virtual-bot:pending-response:v1';
 const PENDING_TTL_SECONDS = 15 * 60; // 15 minutes
 const __pendingResponseMemory = new Map(); // requestId -> { payload, expiresAt } (local-dev fallback only)
@@ -5430,6 +5447,26 @@ async function handler(req, res) {
         });
     }
 
+    // FEATURE: آپلود پیوست قبل از ارسال پیام (تکه‌تکه، نگهداری یک‌ساعته در KV/Redis)
+    if (req.body?.mode === 'upload') {
+        const { uploadId, index, total, data } = req.body;
+        const valid = /^[A-Za-z0-9-]{16,64}$/.test(String(uploadId || ''))
+            && Number.isInteger(index) && Number.isInteger(total) && total > 0 && total <= MAX_UPLOAD_CHUNKS
+            && index >= 0 && index < total
+            && typeof data === 'string' && data.length > 0 && data.length <= MAX_UPLOAD_CHUNK_CHARS;
+        if (!valid) return res.status(400).json({ error: { message: 'تکه‌ی آپلود نامعتبر است.' } });
+        // بدون KV، درخواست بعدی ممکن است به instance دیگری برسد؛ اپ فایل را مثل قبل می‌فرستد.
+        if (!hasUsageKV()) return res.status(501).json({ error: { message: 'فضای آپلود تنظیم نشده.' } });
+        try {
+            await usageKvCommand('SET', [`${UPLOAD_KV_PREFIX}:${uploadId}:${index}`, data, 'EX', '3600']);
+            if (index === total - 1) await usageKvCommand('SET', [`${UPLOAD_KV_PREFIX}:${uploadId}:n`, String(total), 'EX', '3600']);
+            return res.status(200).json({ ok: true });
+        } catch (err) {
+            log.warn('upload.store_failed', { message: err?.message || String(err) });
+            return res.status(503).json({ error: { message: 'ذخیره‌ی فایل ناموفق بود.' } });
+        }
+    }
+
     const requestStartedAt = Date.now();
     // FIX: قطع شدن کلاینت (بستن اپ) نباید کار سرور را بکشد یا با error event بی‌هندلر کرش بدهد؛
     // سرور کار را تمام می‌کند و نتیجه را با savePendingResponse زیر requestId نگه می‌دارد.
@@ -5454,6 +5491,16 @@ async function handler(req, res) {
             }
         } catch (_) {
             // If we can't measure it, don't block the request over this alone.
+        }
+
+        // پیوست‌هایی که قبلاً آپلود شده‌اند: uploadId را با محتوای واقعی جایگزین کن
+        for (const f of (Array.isArray(req.body?.files) ? req.body.files.slice(0, 10) : [])) {
+            if (!f?.uploadId || f.base64) continue;
+            const base64 = await readUpload(String(f.uploadId));
+            if (!base64) {
+                return res.status(410).json({ error: { message: 'فایل آپلودشده پیدا نشد. لطفاً دوباره ضمیمه‌اش کن.' } });
+            }
+            f.base64 = base64;
         }
 
         const wantsStream =
