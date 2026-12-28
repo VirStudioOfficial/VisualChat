@@ -4019,7 +4019,9 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
 
                             return {
                                 thinkingConfig: {
-                                    thinkingLevel: requestedLevel || defaultLevel
+                                    thinkingLevel: requestedLevel || defaultLevel,
+                                    // تا بفهمیم مدل واقعاً کِی در حال تفکر است
+                                    includeThoughts: true
                                 }
                             };
                         })(),
@@ -4272,6 +4274,7 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
             armPreambleHoldTimer();
         };
 
+        let thinkingStepSent = false;
         const handleEventPayload = (jsonStr) => {
             let evt;
             try { evt = JSON.parse(jsonStr); } catch (_) { return; }
@@ -4309,6 +4312,16 @@ async function runAgentLoop({ currentModel, currentKey, keyIndex, systemText, co
             }
 
             for (const part of parts) {
+                // پارت فکر: فقط وضعیت «در حال تفکر» را اعلام می‌کنیم؛ متنش
+                // نه به کاربر می‌رود و نه وارد تاریخچه‌ی مدل می‌شود.
+                if (part.thought === true) {
+                    if (!thinkingStepSent && onStep) {
+                        thinkingStepSent = true;
+                        try { onStep('در حال تفکر', 'thinking'); } catch (_) {}
+                    }
+                    if (part.thoughtSignature) accumulatedParts.push({ text: '', thoughtSignature: part.thoughtSignature });
+                    continue;
+                }
                 if (typeof part.text === 'string') {
                     // FIX (root cause of "Function call is missing a
                     // thought_signature"): in the generateContent API,
