@@ -5400,6 +5400,76 @@ const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
 // wouldn't already accept, with headroom for JSON overhead.
 const MAX_REQUEST_BYTES = 20 * 1024 * 1024; // 20MB
 
+/*
+|--------------------------------------------------------------------------
+| DeepSeek (FreePI - OpenAI format)
+|--------------------------------------------------------------------------
+| مسیر جدا از Gemini: همان system prompt و تاریخچه، با استریم و بدون ابزار.
+| کلید فقط از env خوانده می‌شود: FREEPI_API_KEY
+*/
+const DEEPSEEK_MODEL = 'deepseek-v4.1-flash';
+const FREEPI_URL = 'https://inference.freepi.ai/v1/chat/completions';
+
+function toOpenAIMessages(systemText, contents) {
+    const messages = [{
+        role: 'system',
+        content: systemText + '\n\nمهم: در این مدل هیچ ابزاری در دسترس نداری (جستجوی وب، خواندن لینک، ویرایش یا ساخت فایل، اجرای کد، تغییر تنظیمات). ادعای استفاده از آن‌ها را نکن؛ اگر کد لازم بود، آن را داخل متن پاسخ بنویس.\n'
+    }];
+    for (const c of contents) {
+        let text = (c.parts || []).map(p => p.text || '').join('');
+        if ((c.parts || []).some(p => p.inline_data)) {
+            text += '\n[کاربر عکس/فایل پیوست کرده که این مدل نمی‌تواند آن را ببیند؛ این را صادقانه بگو.]';
+        }
+        messages.push({ role: c.role === 'model' ? 'assistant' : 'user', content: text });
+    }
+    return messages;
+}
+
+async function streamDeepSeek({ apiKey, messages, signal, onText, onThinking }) {
+    const response = await fetch(FREEPI_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
+        body: JSON.stringify({ model: DEEPSEEK_MODEL, messages, stream: true }),
+        signal
+    });
+    if (!response.ok) {
+        const body = await response.text().catch(() => '');
+        const err = new Error(`FreePI ${response.status}: ${body.slice(0, 300)}`);
+        err.status = response.status;
+        throw err;
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finishReason = null;
+    let sawDone = false;
+    let thinkingSent = false;
+    const handleLine = (line) => {
+        if (!line.startsWith('data:')) return;
+        const data = line.slice(5).trim();
+        if (data === '[DONE]') { sawDone = true; return; }
+        let evt;
+        try { evt = JSON.parse(data); } catch (_) { return; }
+        if (evt.error) throw new Error(`FreePI: ${evt.error.message || JSON.stringify(evt.error)}`);
+        const choice = evt.choices?.[0];
+        if (!choice) return;
+        if (choice.delta?.reasoning_content && !thinkingSent) { thinkingSent = true; onThinking?.(); }
+        if (choice.delta?.content) onText(choice.delta.content);
+        if (choice.finish_reason) finishReason = choice.finish_reason;
+    };
+    while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop();
+        lines.forEach(handleLine);
+    }
+    handleLine(buffer);
+    if (!sawDone && !finishReason) throw new Error('FreePI: stream closed before finishing');
+    return { truncated: finishReason === 'length' };
+}
+
 async function handler(req, res) {
     res.setHeader(
         'Access-Control-Allow-Origin',
@@ -6122,6 +6192,7 @@ async function handler(req, res) {
             MODEL_NAME === 'gemini-3.6-flash' ? 'Virtual Bot 1.6' :
             MODEL_NAME === 'gemini-4-hydrogen' ? 'Virtual Bot 1.8' :
             MODEL_NAME === 'gemini-helium' ? 'Virtual Bot 1.9' :
+            MODEL_NAME === DEEPSEEK_MODEL ? 'Virtual Fast' :
             'Virtual Bot';
 
         systemText = `
@@ -6427,6 +6498,65 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
 - اگر فقط «نظرت چیه» پرسید و نکته خاصی نداری، کوتاه و صادقانه بگو؛ لازم نیست ایراد/پیشنهاد مصنوعی بسازی.
 - در این حالت apply_edit/verify_file/write_block را صدا نزن.
 `;
+            }
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | DeepSeek route (جدا از زنجیره‌ی Gemini)
+        |--------------------------------------------------------------------------
+        */
+        if (MODEL_NAME === DEEPSEEK_MODEL) {
+            const apiKey = (process.env.FREEPI_API_KEY || '').trim();
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(),
+                Math.max(0, requestStartedAt + (Number(process.env.AGENT_HARD_DEADLINE_MS) || 285000) - Date.now()));
+            const send = (payload) => {
+                if (!wantsStream) return;
+                try { res.write(`data: ${JSON.stringify(payload)}\n\n`); res.flush?.(); } catch (_) {}
+            };
+            if (wantsStream) {
+                res.writeHead(200, {
+                    'Content-Type': 'text/event-stream; charset=utf-8',
+                    'Cache-Control': 'no-cache, no-transform',
+                    'Connection': 'keep-alive',
+                    'X-Accel-Buffering': 'no'
+                });
+                res.flushHeaders?.();
+            }
+            let fullText = '';
+            try {
+                if (!apiKey) throw new Error('FREEPI_API_KEY is not set');
+                const { truncated } = await streamDeepSeek({
+                    apiKey,
+                    messages: toOpenAIMessages(systemText, contents),
+                    signal: controller.signal,
+                    onText: (t) => { fullText += t; send({ text: t }); },
+                    onThinking: () => send({ step: 'در حال تفکر' })
+                });
+                if (!fullText) throw new Error('FreePI: empty reply');
+                const result = { done: true, finishReason: truncated ? 'MAX_TOKENS' : 'STOP', truncated, askUser: false };
+                log.info('request.completed', { mode: 'deepseek', durationMs: Date.now() - requestStartedAt });
+                if (!wantsStream) return res.status(200).json({ text: fullText, ...result });
+                send(result);
+                await savePendingResponse(requestId, { text: fullText, ...result });
+                return res.end();
+            } catch (error) {
+                log.error('deepseek.failed', { status: error.status || null, message: error.message });
+                const payload = {
+                    message: error.status === 429
+                        ? 'Virtual Fast به محدودیت درخواست رسیده است؛ کمی بعد دوباره تلاش کن.'
+                        : 'Virtual Fast جواب نداد. دوباره امتحان کن یا مدل دیگری انتخاب کن.',
+                    type: 'deepseek_error',
+                    stage: 'deepseek',
+                    detail: error.message
+                };
+                if (!wantsStream) return res.status(502).json({ error: payload });
+                send({ error: payload });
+                await savePendingResponse(requestId, { done: true, failed: true, error: payload });
+                return res.end();
+            } finally {
+                clearTimeout(timer);
             }
         }
 
