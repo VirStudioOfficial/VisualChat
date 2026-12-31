@@ -5404,7 +5404,7 @@ const MAX_REQUEST_BYTES = 20 * 1024 * 1024; // 20MB
 |--------------------------------------------------------------------------
 | DeepSeek (FreePI - OpenAI format)
 |--------------------------------------------------------------------------
-| مسیر جدا از Gemini: همان system prompt و تاریخچه، با استریم و بدون ابزار.
+| مسیر جدا از Gemini: همان system prompt و تاریخچه، با استریم و ابزارها.
 | کلید فقط از env خوانده می‌شود: FREEPI_API_KEY
 */
 const DEEPSEEK_MODEL = 'deepseek-v4.1-flash';
@@ -5413,23 +5413,41 @@ const FREEPI_URL = 'https://inference.freepi.ai/v1/chat/completions';
 function toOpenAIMessages(systemText, contents) {
     const messages = [{
         role: 'system',
-        content: systemText + '\n\nمهم: در این مدل هیچ ابزاری در دسترس نداری (جستجوی وب، خواندن لینک، ویرایش یا ساخت فایل، اجرای کد، تغییر تنظیمات). ادعای استفاده از آن‌ها را نکن؛ اگر کد لازم بود، آن را داخل متن پاسخ بنویس.\n'
+        content: systemText
     }];
     for (const c of contents) {
+        const role = c.role === 'model' ? 'assistant' : 'user';
         let text = (c.parts || []).map(p => p.text || '').join('');
-        if ((c.parts || []).some(p => p.inline_data)) {
-            text += '\n[کاربر عکس/فایل پیوست کرده که این مدل نمی‌تواند آن را ببیند؛ این را صادقانه بگو.]';
+        const files = (c.parts || []).map(p => p.inline_data).filter(Boolean);
+        const images = files.filter(f => /^image\//i.test(f.mime_type || ''));
+        if (files.length > images.length) {
+            text += '\n[کاربر ویدیو یا PDF پیوست کرده که این مدل نمی‌تواند آن را ببیند؛ این را صادقانه بگو.]';
         }
-        messages.push({ role: c.role === 'model' ? 'assistant' : 'user', content: text });
+        messages.push({
+            role,
+            content: images.length
+                ? [
+                    { type: 'text', text },
+                    ...images.map(f => ({ type: 'image_url', image_url: { url: `data:${f.mime_type};base64,${f.data}` } }))
+                ]
+                : text
+        });
     }
     return messages;
 }
 
-async function streamDeepSeek({ apiKey, messages, signal, onText, onThinking }) {
+function toOpenAISchema(node) {
+    if (Array.isArray(node)) return node.map(toOpenAISchema);
+    if (!node || typeof node !== 'object') return node;
+    return Object.fromEntries(Object.entries(node).map(([k, v]) =>
+        [k, k === 'type' && typeof v === 'string' ? v.toLowerCase() : toOpenAISchema(v)]));
+}
+
+async function streamDeepSeek({ apiKey, messages, tools, signal, onText, onThinking }) {
     const response = await fetch(FREEPI_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
-        body: JSON.stringify({ model: DEEPSEEK_MODEL, messages, stream: true }),
+        body: JSON.stringify({ model: DEEPSEEK_MODEL, messages, stream: true, ...(tools?.length ? { tools } : {}) }),
         signal
     });
     if (!response.ok) {
@@ -5444,6 +5462,9 @@ async function streamDeepSeek({ apiKey, messages, signal, onText, onThinking }) 
     let finishReason = null;
     let sawDone = false;
     let thinkingSent = false;
+    let text = '';
+    let reasoning = '';
+    const toolCalls = [];
     const handleLine = (line) => {
         if (!line.startsWith('data:')) return;
         const data = line.slice(5).trim();
@@ -5453,8 +5474,18 @@ async function streamDeepSeek({ apiKey, messages, signal, onText, onThinking }) 
         if (evt.error) throw new Error(`FreePI: ${evt.error.message || JSON.stringify(evt.error)}`);
         const choice = evt.choices?.[0];
         if (!choice) return;
-        if (choice.delta?.reasoning_content && !thinkingSent) { thinkingSent = true; onThinking?.(); }
-        if (choice.delta?.content) onText(choice.delta.content);
+        if (choice.delta?.reasoning_content) {
+            reasoning += choice.delta.reasoning_content;
+            if (!thinkingSent) { thinkingSent = true; onThinking?.(); }
+        }
+        if (choice.delta?.content) { text += choice.delta.content; onText(choice.delta.content); }
+        for (const tc of choice.delta?.tool_calls || []) {
+            const i = tc.index ?? 0;
+            const slot = toolCalls[i] || (toolCalls[i] = { id: '', type: 'function', function: { name: '', arguments: '' } });
+            if (tc.id) slot.id = tc.id;
+            if (tc.function?.name) slot.function.name = tc.function.name;
+            if (tc.function?.arguments) slot.function.arguments += tc.function.arguments;
+        }
         if (choice.finish_reason) finishReason = choice.finish_reason;
     };
     while (true) {
@@ -5467,7 +5498,7 @@ async function streamDeepSeek({ apiKey, messages, signal, onText, onThinking }) 
     }
     handleLine(buffer);
     if (!sawDone && !finishReason) throw new Error('FreePI: stream closed before finishing');
-    return { truncated: finishReason === 'length' };
+    return { truncated: finishReason === 'length', text, reasoning, toolCalls: toolCalls.filter(Boolean) };
 }
 
 async function handler(req, res) {
@@ -6527,15 +6558,110 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
             let fullText = '';
             try {
                 if (!apiKey) throw new Error('FREEPI_API_KEY is not set');
-                const { truncated } = await streamDeepSeek({
-                    apiKey,
-                    messages: toOpenAIMessages(systemText, contents),
-                    signal: controller.signal,
-                    onText: (t) => { fullText += t; send({ text: t }); },
-                    onThinking: () => send({ step: 'در حال تفکر' })
-                });
+
+                const editStates = new Map();
+                for (const f of textFiles) editStates.set(f.name || 'file', createFileEditState(f));
+                const userImages = extractUserImages(contents);
+                const toolCtx = {
+                    tavilyKeys, archivedFiles, usedFileNames, textFiles, searchCache, editStates, userImages,
+                    rejectedWriteBlocksByFile: new Map(),
+                    originalFreshFileNames: new Set(textFiles.map(f => f.name).filter(Boolean))
+                };
+                const lensUsable = userImages.length > 0 && isReverseImageSearchConfigured();
+                const tools = [
+                    ...GEMINI_TOOLS[0].function_declarations.filter(fn => fn.name !== LENS_TOOL_NAME || lensUsable),
+                    ...THREE_TOOL_DECLARATIONS,
+                    ...(googleAccessToken ? filterGoogleToolDeclarations(googleServices) : [])
+                ].map(fn => ({
+                    type: 'function',
+                    function: {
+                        name: fn.name,
+                        description: fn.description,
+                        parameters: toOpenAISchema(fn.parameters || { type: 'object', properties: {} })
+                    }
+                }));
+                const messages = toOpenAIMessages(systemText, contents);
+
+                const MAX_ROUNDS = 20;
+                let truncated = false;
+                let askUser = false;
+                let appAction = null;
+                let finished = false;
+                const say = (t) => { fullText += t; send({ text: t }); };
+
+                for (let round = 0; round < MAX_ROUNDS && !finished; round++) {
+                    const turn = await streamDeepSeek({
+                        apiKey,
+                        messages,
+                        tools,
+                        signal: controller.signal,
+                        onText: say,
+                        onThinking: () => send({ step: 'در حال تفکر' })
+                    });
+                    truncated = turn.truncated;
+                    if (!turn.toolCalls.length) { finished = true; break; }
+                    // آرگومان‌های بریده‌شده را اجرا نکن
+                    if (truncated) { finished = true; break; }
+
+                    turn.toolCalls.forEach((c, i) => { if (!c.id) c.id = `call_${round}_${i}`; });
+                    messages.push({
+                        role: 'assistant',
+                        content: turn.text || '',
+                        ...(turn.reasoning ? { reasoning_content: turn.reasoning } : {}),
+                        tool_calls: turn.toolCalls
+                    });
+
+                    for (const call of turn.toolCalls) {
+                        const name = call.function.name;
+                        let result;
+                        try {
+                            const args = JSON.parse(call.function.arguments || '{}');
+                            if (name === 'change_app_setting') {
+                                appAction = { setting: args.setting || '', value: args.value || '' };
+                                say(args.setting === 'font' ? 'فونت برنامه رو عوض کردم.' : 'تم برنامه رو عوض کردم.');
+                                finished = true;
+                                break;
+                            }
+                            send({ step: describeToolCall(name) });
+                            result = isThreeTool(name)
+                                ? await executeThreeTool(name, args)
+                                : isGoogleTool(name)
+                                    ? (isGoogleServiceAllowed(name, googleServices)
+                                        ? await executeGoogleTool(name, args, googleAccessToken)
+                                        : { error: 'این سرویس گوگل در بخش «کانکتورها» خاموش است.' })
+                                    : await executeToolCall(name, args, toolCtx);
+                        } catch (error) {
+                            result = { error: `اجرای ابزار ناموفق بود: ${error.message}` };
+                        }
+                        if (result?.askUser) {
+                            say(result.askUser);
+                            askUser = true;
+                            finished = true;
+                            break;
+                        }
+                        collectToolSources(searchState, result);
+                        // اسکرین‌شات حجیم است و sources فقط برای UI است
+                        const { screenshot, sources, ...forModel } = result || {};
+                        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(forModel) });
+                    }
+                }
+
+                const editedFiles = collectPartialEditedFiles(textFiles);
+                const hitLimit = !finished;
+                if (hitLimit) say('\n\nبه سقف مراحل رسیدم. بنویس «ادامه بده» تا ادامه بدم.');
+                if (!fullText && editedFiles.length) say('تغییرات انجام شد و فایل ضمیمه است.');
                 if (!fullText) throw new Error('FreePI: empty reply');
-                const result = { done: true, finishReason: truncated ? 'MAX_TOKENS' : 'STOP', truncated, askUser: false };
+
+                const result = {
+                    done: true,
+                    finishReason: hitLimit ? 'TOOL_LOOP_LIMIT' : truncated ? 'MAX_TOKENS' : 'STOP',
+                    truncated,
+                    askUser,
+                    ...(appAction ? { appAction } : {}),
+                    ...(hitLimit ? { canContinue: true } : {}),
+                    ...(editedFiles.length ? { editedFiles } : {}),
+                    ...(searchState.sources?.length ? { sources: searchState.sources } : {})
+                };
                 log.info('request.completed', { mode: 'deepseek', durationMs: Date.now() - requestStartedAt });
                 if (!wantsStream) return res.status(200).json({ text: fullText, ...result });
                 send(result);
@@ -6549,7 +6675,11 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
                         : 'Virtual Fast جواب نداد. دوباره امتحان کن یا مدل دیگری انتخاب کن.',
                     type: 'deepseek_error',
                     stage: 'deepseek',
-                    detail: error.message
+                    detail: error.message,
+                    ...(() => {
+                        const pf = collectPartialEditedFiles(textFiles);
+                        return pf.length ? { partialFiles: pf, canContinue: true } : {};
+                    })()
                 };
                 if (!wantsStream) return res.status(502).json({ error: payload });
                 send({ error: payload });
