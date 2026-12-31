@@ -6083,9 +6083,9 @@ async function handler(req, res) {
         }).format(now);
         const tehranTime = new Intl.DateTimeFormat('fa-IR', {
             timeZone: 'Asia/Tehran',
-            hour: '2-digit',
-            minute: '2-digit'
+            hour: '2-digit'
         }).format(now);
+        // دقیقه عمداً نیست: تغییر هر دقیقه‌ی system prompt کش ضمنی Gemini را می‌شکند
         const dateContext = `
 اطلاعات زمان واقعی؛ همیشه همین را ملاک بگیر:
 امروز: ${jalaliDate} (میلادی: ${gregorianDate})
@@ -6809,6 +6809,7 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
                                 // همان چیزی که کلاینت از استریم ساخته بود را
                                 // بتوانیم در savePendingResponse ذخیره کنیم.
                                 streamedTextSoFar += t;
+                                sharedRequestState.textSent = true;
                                 res.write(`data: ${JSON.stringify({ text: t })}\n\n`);
                                 if (typeof res.flush === 'function') res.flush();
                             };
@@ -7054,6 +7055,10 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
                         // limit. Rotating keys or models cannot fix it, so stop
                         // the retry loop immediately and surface the real reason.
                         if (!classified.retryable) {
+                            break outerLoop;
+                        }
+                        // متنی که به کاربر رفته پس‌گرفتنی نیست؛ تلاش دوباره آن را تکرار می‌کند
+                        if (sharedRequestState.textSent) {
                             break outerLoop;
                         }
 
