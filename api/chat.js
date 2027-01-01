@@ -5443,11 +5443,11 @@ function toOpenAISchema(node) {
         [k, k === 'type' && typeof v === 'string' ? v.toLowerCase() : toOpenAISchema(v)]));
 }
 
-async function streamDeepSeek({ apiKey, messages, tools, signal, onText, onThinking }) {
+async function streamDeepSeek({ apiKey, messages, tools, reasoningEffort, signal, onText, onThinking }) {
     const response = await fetch(FREEPI_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
-        body: JSON.stringify({ model: DEEPSEEK_MODEL, messages, stream: true, ...(tools?.length ? { tools } : {}) }),
+        body: JSON.stringify({ model: DEEPSEEK_MODEL, messages, stream: true, ...(tools?.length ? { tools } : {}), ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}) }),
         signal
     });
     if (!response.ok) {
@@ -6594,6 +6594,7 @@ ${allUsedNames.length ? 'نام‌هایی که قبلاً در این گفتگ�
                         apiKey,
                         messages,
                         tools,
+                        reasoningEffort: THINK_LEVEL_MAP[thinkLevel],
                         signal: controller.signal,
                         onText: say,
                         onThinking: () => send({ step: 'در حال تفکر' })
